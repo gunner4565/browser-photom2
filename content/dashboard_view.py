@@ -53,7 +53,8 @@ INSTRUCTIONS = f"""
   <li>Choose your <b>telescope</b>, then enter your <b>AAVSO observer
       code</b> and the <b>elevation</b> of your observing site. The form asks
       only for what your telescope's image headers don't record (the Seestar
-      records latitude and longitude). This browser remembers what you enter,
+      records latitude and longitude; the Dwarf 3 does not, so they are
+      required for it). This browser remembers what you enter,
       so next time it is filled in for you; change it if you are observing
       from somewhere else.</li>
   <li>Drag a <b>folder</b> of FITS frames of a <b>single object</b>, or some
@@ -387,13 +388,35 @@ class DashboardView:
         A hidden latitude or longitude left filled would still override the
         header, unseen, so it is cleared. With no profiles, all are shown.
         """
-        name = self.telescope.value
-        wanted = self._profiles.get(name, FIELD_ORDER) if self._profiles else FIELD_ORDER
+        wanted = self._wanted()
+        required = self._required()
         for key, field in self._fields.items():
             visible = key in wanted
             _show(field, visible)
             if not visible:
                 field.value = ""
+            if key in ("site_lat", "site_lon"):
+                field.placeholder = (
+                    "required — not in headers" if key in required
+                    else "optional — from header"
+                )
+
+    def _wanted(self):
+        """The form keys the chosen telescope asks for (all, with no profiles)."""
+        if not self._profiles:
+            return FIELD_ORDER
+        return self._profiles.get(self.telescope.value, FIELD_ORDER)
+
+    def _required(self):
+        """Latitude/longitude keys the chosen telescope's headers lack.
+
+        A field the profile asks for has no header card behind it, so a
+        blank one cannot fall back to anything. With no profiles to go by,
+        the form cannot tell, and leaves them optional as it always did.
+        """
+        if not self._profiles:
+            return ()
+        return tuple(k for k in ("site_lat", "site_lon") if k in self._wanted())
 
     def _saved(self):
         """What the browser remembers, as ``(observer, {telescope: {key: value}})``.
@@ -484,6 +507,7 @@ class DashboardView:
             site_elev=self.elevation.value,
             site_lat=self.latitude.value,
             site_lon=self.longitude.value,
+            require=self._required(),
         )
         # Read live by the processor on every frame, so it stays correct even
         # if the form is edited between folders.

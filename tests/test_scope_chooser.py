@@ -62,6 +62,27 @@ def test_a_telescope_without_site_headers_shows_latitude_and_longitude(make_view
                                   view.longitude))
 
 
+def test_latitude_and_longitude_are_required_when_the_headers_lack_them(make_view):
+    view = make_view()
+    view.telescope.value = "Other"
+    view.observer.value = "XXXX"
+    view.elevation.value = "20"
+    assert not view.drop_zone.armed
+    assert "required" in view.latitude.placeholder
+    assert "required" in view.errors.value
+    view.latitude.value = "51.5"
+    view.longitude.value = "-0.1"
+    assert view.drop_zone.armed
+
+
+def test_without_profiles_latitude_and_longitude_stay_optional(make_view):
+    view = make_view(profiles={})
+    view.observer.value = "XXXX"
+    view.elevation.value = "20"
+    assert view.drop_zone.armed
+    assert "optional" in view.latitude.placeholder
+
+
 def test_hiding_a_field_clears_it(make_view):
     # A hidden latitude would still override the header, unseen.
     view = make_view()

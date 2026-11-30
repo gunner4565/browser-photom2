@@ -136,6 +136,23 @@ def test_non_numeric_lat_lon_reported():
     assert len(errors) == 2
 
 
+def test_required_lat_lon_cannot_be_blank():
+    # A telescope whose headers carry no position (the Dwarf 3).
+    meta, errors = validate_metadata(
+        observer="XXXX", site_elev=1675, require=("site_lat", "site_lon")
+    )
+    assert "site_lat" not in meta and "site_lon" not in meta
+    assert len(errors) == 2
+    assert all("required" in e for e in errors)
+
+    meta, errors = validate_metadata(
+        observer="XXXX", site_elev=1675, site_lat="40", site_lon="-90",
+        require=("site_lat", "site_lon"),
+    )
+    assert errors == []
+    assert (meta["site_lat"], meta["site_lon"]) == (40.0, -90.0)
+
+
 def test_all_errors_are_collected_not_just_the_first():
     meta, errors = validate_metadata(
         observer="", site_elev="", site_lat=95, site_lon=-500
