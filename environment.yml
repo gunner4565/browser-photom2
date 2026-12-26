@@ -10,21 +10,20 @@ dependencies:
   - xeus-python
   - numpy
   # astropy-base = full astropy package without the metapackage's "recommended"
-  # extras (pandas, pyarrow, dask, s3fs, h5py, ...) that astrowidgets doesn't need
+  # extras (pandas, pyarrow, dask, s3fs, h5py, ...) that the dashboard doesn't need
   - astropy-base
-  # pure-Python (noarch); queries need the local CORS proxy — see content/helper.py
+  # pure-Python (noarch); bandaid's Gaia DR3 query goes through its VizieR client
   - astroquery
-  - matplotlib
-  - pillow
   # bandaid pipeline deps with emscripten-forge builds
   - scipy
   # bandaid's floor since 9baaf7c; only the renamed channel above has 3.1.1
   - photutils>=3.1.1
   - scikit-image
   # pure-Python noarch; pydantic pins an exact pydantic-core, which must
-  # intersect emscripten-forge's builds — pin pydantic down a version if the
-  # solve fails
-  - pydantic
+  # intersect emscripten-forge's builds. The starlist schema package needs
+  # 2.11 or later, and the pip block below does not carry that into the
+  # solve, so if the solve fails pin down no further than 2.11.
+  - pydantic>=2.11
   - python-dateutil
   - ipywidgets>=8
   # noarch on conda-forge, as are all three of its deps, so it belongs here
@@ -32,15 +31,7 @@ dependencies:
   # version must match pixi.toml exactly — jupyterlite copies the prebuilt
   # front end from the *host* env, and a mismatch silently fails to register.
   - anywidget==0.11.0
-  - ipyevents
-  - bqplot>=0.13
-  - bqplot-gl
-  # bqplot-image-gl comes from PyPI below: conda-forge only has 1.9.2, whose
-  # JS targets bqplot 0.12 and silently renders nothing with bqplot 0.13
   - pip:
-      - bqplot-image-gl==1.10.1
-      - astro-image-display-api
-      - ./astrowidgets-src
       # jupyterlite-xeus pip does NOT resolve dependencies — deliberately, so
       # huggingface_hub, jax, and twirl's numpy<2 pin never enter the env.
       # Pinned: twirl 0.6.0 (PyPI 2026-10-26) rewrote find_transform with
@@ -52,4 +43,6 @@ dependencies:
       - twirl==0.5.2
       - ./eloy-src
       - ./bandaid-src
-      - ./aavso-starlist-schema-src
+      # The starlist schema package is a subdirectory of AAVSO/public-utils,
+      # checked out by `pixi run fetch-starlist-schema` at the tag bandaid pins.
+      - ./aavso-public-utils-src/schemas/starlist

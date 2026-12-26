@@ -1,21 +1,20 @@
 """Kernel-side logic for the drag-and-drop photometry dashboard.
 
-`watch_photometry.ipynb` polls the JupyterLite contents drive for files the
-file browser uploaded there. This module replaces that with a widget comm:
-the browser enumerates a dropped folder itself and streams each image into the
-kernel's own MEMFS at `/tmp`, so an image never touches the contents drive.
-That removes the two slowest things about the notebook path — the IndexedDB
-write on upload, and the "keep the dropped folder closed in the file browser"
-rule (an open listing re-polls the drive, 6.5 vs 3.4 s/frame; see
-`docs/speedup-plan-2026-08.md` §1 rule b). Only the `.star` starlists still go
-to the drive, in `results/`.
+The browser enumerates a dropped folder itself and streams each image over a
+widget comm into the kernel's own MEMFS at `/tmp`, so an image never touches
+the JupyterLite contents drive: no IndexedDB write on upload, and no
+file-browser listing re-polling the drive (6.5 vs 3.4 s/frame;
+`docs/speedup-plan-2026-08.md` §1 rule b). Only the `.star` starlists go to
+the drive, in `results/`.
 
 The kernel only receives comm messages while it is idle, so there is no loop
 here: everything happens inside `PhotometryDashboard.handle_message`.
 
 Everything above `make_bandaid_processor` is import-free beyond the standard
-library, so `pixi run test` needs neither numpy, astropy nor bandaid — the
-photometry is injected as a `process_frame(path, name)` callable.
+library, except that `validate_metadata` and `add_software_entry` import the
+starlist schema package (pydantic and numpy) when they are called. So `pixi run test` needs neither
+astropy nor bandaid — the photometry is injected as a
+`process_frame(path, name)` callable.
 """
 
 from __future__ import annotations
@@ -39,6 +38,8 @@ __all__ = [
     "ProtocolError",
     "RunState",
     "SLOWDOWN_FACTOR",
+    "add_software_entry",
+    "browser_photom_software",
     "build_results_zip",
     "feedback_url",
     "format_duration",
@@ -56,17 +57,18 @@ __all__ = [
 # 1 MiB. Small enough that peak memory is one chunk plus the MEMFS file
 # (rather than the whole image twice), and small enough that the design does
 # not depend on how large a single binary comm buffer xeus-wasm can carry --
-# `spike_comm.ipynb` measures that and this number can be raised from data.
+# docs/dashboard.md §8 records a measurement of that, and this number can be
+# raised from data.
 CHUNK_BYTES = 1 << 20
 
 # How much slower a run goes while its tab is hidden: Chrome throttles a
 # background tab's main thread, and every widget-comm message passes through
-# it. Measured ~7x on the notebook path (`docs/speedup-plan-2026-08.md` §1
-# rule a); the dashboard's own slowdown has not been re-measured, which is
-# why this is the one place the number lives. `DropZone.slowdown_factor`
-# defaults to it and `PhotometryDashboard.attach()` pushes it to the front
-# end, so the JS warnings and the Python notice/banner always quote the same
-# figure.
+# it. Measured ~7x before the dashboard existed
+# (`docs/speedup-plan-2026-08.md` §1 rule a); the dashboard's own slowdown
+# has not been re-measured, which is why this is the one place the number
+# lives. `DropZone.slowdown_factor` defaults to it and
+# `PhotometryDashboard.attach()` pushes it to the front end, so the JS
+# warnings and the Python notice/banner always quote the same figure.
 SLOWDOWN_FACTOR = 7
 
 # A hidden episode shorter than this in which no frame finished is not worth
@@ -82,14 +84,26 @@ class ProtocolError(Exception):
 # Provenance
 # --------------------------------------------------------------------------
 #
-# The starlist schema has no field yet for the software that produced a
-# starlist. Until it does, the two SHAs that determine a starlist's numbers
-# -- the pinned bandaid commit and this repo's commit -- ride in the file
-# names: every `.star` is `<stem>.<tag>.star` and the download is
-# `<run>-starlists.<tag>.zip`, with `<tag>` = `bandaid-<sha>.browser-photom-
-# <sha>`. The SHAs come from `build_info.py`, which `pixi run build-info`
+# Two places name the software that made a starlist.
+#
+# Inside each `.star`: starlist schema 1.0.0's `photometry_software` list,
+# one `<name> <version>` entry per package. bandaid writes its own entry
+# (`"bandaid <version>"`) and overwrites anything a caller passes, so the
+# dashboard adds `"browser-photom <version>"` after bandaid has written the
+# file (`add_software_entry`, called from `make_bandaid_processor`), e.g.
+# `["bandaid 0.1.dev1046+g702c844fb", "browser-photom 0.1.0+g848936b"]`.
+# The version is this repo's `pixi.toml` version plus the build's commit,
+# in the form bandaid's own hatch-vcs version uses
+# (`browser_photom_software`).
+#
+# In the file names: every `.star` is `<stem>.<tag>.star` and the download
+# is `<run>-starlists.<tag>.zip`, with `<tag>` = `bandaid-<sha>.browser-
+# photom-<sha>`, so the two SHAs that determine a starlist's numbers show
+# without opening a file and survive in a listing of the zip.
+#
+# Both come from `build_info.py`, which `pixi run build-info`
 # (scripts/write_build_info.py) generates on the host from the two git
-# checkouts; the kernel cannot discover them itself.
+# checkouts and `pixi.toml`; the kernel cannot discover them itself.
 
 UNKNOWN_SHA = "unknown"
 
@@ -111,6 +125,54 @@ def software_versions():
         "bandaid": str(getattr(build_info, "BANDAID_SHA", UNKNOWN_SHA)),
         "browser_photom": str(getattr(build_info, "BROWSER_PHOTOM_SHA", UNKNOWN_SHA)),
     }
+
+
+def browser_photom_software():
+    """This build's ``photometry_software`` entry: ``browser-photom <version>``.
+
+    The version is ``build_info.VERSION`` (the ``pixi.toml`` version) with
+    the build's commit as a PEP 440 local label, the form bandaid's own
+    hatch-vcs version takes (``0.1.dev1046+g702c844fb``):
+    ``browser-photom 0.1.0+g848936b``, or ``...+g848936b.dirty`` for a
+    checkout with tracked changes. Without ``build_info`` (the host tests,
+    or a build that skipped the `build-info` task) the entry is
+    ``browser-photom unknown``, as the file names then say ``unknown``.
+    """
+    try:
+        import build_info
+    except ImportError:
+        return "browser-photom unknown"
+    version = str(getattr(build_info, "VERSION", "") or UNKNOWN_SHA)
+    sha = software_versions()["browser_photom"]
+    if version != UNKNOWN_SHA and sha != UNKNOWN_SHA:
+        version = f"{version}+g{sha.replace('-', '.')}"
+    return f"browser-photom {version}"
+
+
+def add_software_entry(star_path, entry):
+    """Append ``entry`` to ``photometry_software`` in a written ``.star``.
+
+    bandaid fills that list with its own entry only, so this runs after
+    bandaid has written the file. The file is read as JSON, the entry added
+    to every list in the set (once: a rewrite of the same file does not
+    repeat it), the result validated by the starlist schema's
+    ``StarListSet``, and written back with ``model_dump_json(indent=2)``,
+    bandaid's own serialisation, so nothing else in the file changes (all
+    155 LS Psc files from bandaid 702c844 come back byte for byte). Raises
+    whatever the schema raises if the entry does not fit (an item over 63
+    characters, or more than 100 entries): a bug here, not a frame problem.
+    """
+    import json
+
+    from aavso_starlist_schema import StarListSet
+
+    path = Path(star_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for star_list in data["star_lists"]:
+        software = star_list["photometry_software"]
+        if entry not in software:
+            software.append(entry)
+    path.write_text(StarListSet.model_validate(data).model_dump_json(indent=2))
 
 
 def feedback_url():
@@ -171,11 +233,9 @@ def _as_number(value):
         number = float(text)
     except ValueError:
         return "bad", None
-    # `float()` accepts "nan"/"inf"/"-inf", and neither survives downstream:
-    # site_elev has no range check to catch them, and the lat/lon bound check
-    # is `abs(value) > limit`, which is False for NaN -- so a typed "nan" would
-    # sail through validation and into USER_META, and from there into every
-    # frame's airmass transform.
+    # `float()` accepts "nan"/"inf"/"-inf". They are classed as not a number
+    # here, so the form says so; passed on, the schema would refuse them and
+    # the form would report a range error instead.
     return ("ok", number) if math.isfinite(number) else ("bad", None)
 
 
@@ -183,6 +243,25 @@ def _as_number(value):
 # returns when every field is filled. `make_bandaid_processor` reads it to
 # say whether the form can fix a prep frame's missing output keys.
 FORM_METADATA_KEYS = frozenset({"observer", "site_elev", "site_lat", "site_lon"})
+
+
+def _schema_refuses(fields):
+    """The names of these StarList fields that the starlist schema refuses.
+
+    Only the form's own fields are passed. The schema reports every failing
+    field at once, each by name, so the "missing" errors for all the other
+    StarList fields are dropped by keeping only the names given here.
+    Imported here, not at the top: the schema package needs pydantic, and
+    this module must import without it (as with `import bandaid` below).
+    """
+    from aavso_starlist_schema import StarList
+    from pydantic import ValidationError
+
+    try:
+        StarList.model_validate(fields)
+    except ValidationError as exc:
+        return {e["loc"][0] for e in exc.errors()} & fields.keys()
+    return set()
 
 
 def validate_metadata(observer=None, site_elev=None, site_lat=None, site_lon=None,
@@ -201,29 +280,53 @@ def validate_metadata(observer=None, site_elev=None, site_lat=None, site_lon=Non
     ``require`` names ``site_lat``/``site_lon`` when the chosen telescope's
     headers do not record them (the Dwarf 3): then a blank one is an error,
     since there is no header card to fall back to.
+
+    Every value that is filled in must also pass the starlist schema, which
+    bandaid applies when a frame's file is written: without the check here
+    a mistyped code or elevation would photometer every frame and then skip
+    every one. The schema decides (`_schema_refuses`); the messages are the
+    form's own, since pydantic's are not fit for a form. A value the schema
+    refuses is reported and left out of the result. The observer code must
+    be typed in ASCII: `str.upper()` turns some other letters into A to Z
+    ("ß" into "SS"), which the schema would then accept.
     """
     meta = {}
     errors = []
 
+    # Clean up what was typed, then let the schema judge every value that
+    # is there to judge, all in one call.
     text = "" if observer is None else str(observer).strip()
-    if text:
-        meta["observer"] = text.upper()
-    else:
-        errors.append("Observer code is required (your AAVSO obscode).")
+    code = text.upper() if text and text.isascii() else None
+    elev_kind, elev = _as_number(site_elev)
+    lat_kind, lat = _as_number(site_lat)
+    lon_kind, lon = _as_number(site_lon)
+    typed = {"observer": code, "site_elev": elev, "site_lat": lat, "site_lon": lon}
+    candidates = {key: value for key, value in typed.items() if value is not None}
+    refused = _schema_refuses(candidates) if candidates else set()
 
-    kind, elev = _as_number(site_elev)
-    if kind == "ok":
+    if not text:
+        errors.append("Observer code is required (your AAVSO obscode).")
+    elif code is not None and "observer" not in refused:
+        meta["observer"] = code
+    else:
+        errors.append(
+            "Observer code must be 2 to 7 letters, as AAVSO issued it "
+            "(no digits, spaces or punctuation)."
+        )
+
+    if elev_kind == "ok" and "site_elev" not in refused:
         meta["site_elev"] = elev
-    elif kind == "blank":
+    elif elev_kind == "ok":
+        errors.append("Site elevation must be between -500 and 9000 metres.")
+    elif elev_kind == "blank":
         errors.append("Site elevation (m) is required; frame headers do not carry it.")
     else:
         errors.append("Site elevation must be a number (metres).")
 
-    for key, label, limit, raw in (
-        ("site_lat", "Latitude", 90.0, site_lat),
-        ("site_lon", "Longitude", 180.0, site_lon),
+    for key, label, limit, kind, value in (
+        ("site_lat", "Latitude", 90, lat_kind, lat),
+        ("site_lon", "Longitude", 180, lon_kind, lon),
     ):
-        kind, value = _as_number(raw)
         if kind == "blank":
             if key in require:
                 errors.append(f"{label} is required; this telescope's frame headers "
@@ -232,8 +335,8 @@ def validate_metadata(observer=None, site_elev=None, site_lat=None, site_lon=Non
         if kind == "bad":
             needed = "" if key in require else " or blank"
             errors.append(f"{label} must be a number (decimal degrees){needed}.")
-        elif abs(value) > limit:
-            errors.append(f"{label} must be between -{limit:g} and {limit:g} degrees.")
+        elif key in refused:
+            errors.append(f"{label} must be between -{limit} and {limit} degrees.")
         else:
             meta[key] = value
 
@@ -249,7 +352,7 @@ class RunState:
     """Counters behind the progress bar.
 
     The total is exact from the first message: the drop handler enumerates
-    every entry before reading a byte, so unlike the watch loop there is no
+    every entry before reading a byte, so unlike polling a folder there is no
     "has the folder stopped growing yet?" guesswork.
     """
 
@@ -428,9 +531,10 @@ def protocol_name(name):
 def _run_dir_name(folder, existing):
     """Pick the directory name for a new run under ``results/``.
 
-    ``folder`` is the dropped folder's name as the browser reported it --
-    untrusted input, so it goes through `protocol_name` like every other
-    browser-supplied name; a front end that sent nothing usable falls back
+    ``folder`` is the dropped or picked folder's name as the browser
+    reported it, or, for loose files, the first file's name without its
+    extension -- untrusted input, so it goes through `protocol_name` like
+    every other browser-supplied name; a front end that sent nothing usable falls back
     to ``run``. Names already in ``existing`` are disambiguated the way
     file managers do: ``foo``, ``foo (1)``, ``foo (2)``, ...
     """
@@ -619,6 +723,22 @@ class LazyProcessor:
         reset = getattr(self._built, "reset", None)
         if reset is not None:
             reset()
+
+    def finish(self):
+        """A run's frames have run out: pass that on to a built processor
+        that wants to know (`make_bandaid_processor`'s end-of-run star
+        flags). Nothing to do if no processor was built or it has no hook.
+        """
+        finish = getattr(self._built, "finish", None)
+        if finish is not None:
+            finish()
+
+    def pending(self):
+        """Names of the frames a built processor may still rewrite (see
+        `make_bandaid_processor`); empty when there is none or it keeps none.
+        """
+        pending = getattr(self._built, "pending", None)
+        return pending() if pending is not None else frozenset()
 
 
 # --------------------------------------------------------------------------
@@ -1250,16 +1370,15 @@ def _route_bandaid_warnings(log):
 
 
 def make_bandaid_processor(
-    user_meta, results_dir="results", *, log=print, cnn=None, on_prep=None,
+    user_meta, results_dir, *, log,
     on_result=None, on_qa=None, provenance=None, clock=time.monotonic,
-    retry_hint=None,
+    on_reflag=None,
 ):
     """Build the real `process_frame(path, name)` used in the browser.
 
     This is the one place the repo calls bandaid's pipeline (`prepare_batch`,
-    `process_frame`, `write_starlist_set`); the watch notebook goes through
-    it too, so a bandaid signature change (the pin in `pixi.toml`) has
-    exactly one call to update.
+    `process_frame`, `write_starlist_set`), so a bandaid signature change
+    (the pin in `pixi.toml`) has exactly one call to update.
 
     `process_frame(path, name)` returns None when the frame was measured and
     its `.star` file written, or a string saying why it was skipped: a batch
@@ -1277,30 +1396,26 @@ def make_bandaid_processor(
     hook that raises -- propagates.
     The `.star` is named `starlist_name(<stem of name>, tag)`, where the tag
     is this build's `provenance_tag` (bandaid and browser-photom SHAs) unless
-    ``provenance`` overrides it.
+    ``provenance`` overrides it. After bandaid writes it, its
+    `photometry_software` lists get this build's `browser_photom_software`
+    entry beside bandaid's (`add_software_entry`); a schema refusal there
+    propagates like any other failed write that is not a `FrameError`.
 
     `user_meta` is read on every frame (by every prep attempt as well as by
     the per-frame step), so the view can keep it live while the form is
-    still editable. `results_dir` may be a zero-arg callable returning
-    the directory to write into, re-read on every frame -- that is how the
+    still editable. `results_dir` is a zero-arg callable returning the
+    directory to write into, re-read on every frame -- that is how the
     dashboard points frames at the current run's directory (which the kernel
     creates per manifest) through a processor that is only built once per
-    session. `cnn` is an already-loaded Ballet centroider to reuse (the watch
-    notebook pre-downloads the weights in its own cell); by default the
-    weights are loaded here. `on_prep(prep)` is called once per batch, right
-    after `prepare_batch` succeeds and before the first frame's own work --
-    the boundary between batch-level and per-frame cost, which is where the
-    notebook's stage timer restarts its clock and where the target star is
-    fixed. `on_result(name, by_filter, prep)` is called
+    session. `log` takes one line of text. `on_result(by_filter)` is called
     after each measured frame's `.star` file is written, with the per-filter
-    tables and the batch prep, for callers that want the tables themselves
-    (the notebook's light curve). `on_qa(name, qa, schema_version)` is called
+    tables (the dashboard reads the resolved site position from them). `on_qa(name, qa, schema_version)` is called
     once for every
     frame that reached bandaid's per-frame step, measured or not, with the
     frame's final QA record: bandaid's own `FrameResult.qa` (a dict keyed by
     `bandaid.QA_MANIFEST_COLUMNS`, every value a plain str/int/float/bool/
-    None), or the ``skipped`` record rebuilt with `qa_record_skipped` when
-    the writer raised a `FrameError` after photometry -- the same row
+    None), or that record with the ``skipped`` status of `qa_record_skipped`
+    when the writer raised a `FrameError` after photometry -- the same row
     bandaid's own `process_batch` would have put in its QA manifest -- and
     the `FrameResult.schema_version` the record was built under (the tester
     reports carry it as ``qa_schema``, so a report says which column set its
@@ -1309,16 +1424,14 @@ def make_bandaid_processor(
     (``g_cut`` is ``inf`` on a sparse frame, ``fwhm`` and
     ``solve_offset_deg`` can be NaN): a sender that needs strict JSON maps
     them to None itself. None of the hooks should raise: an exception
-    from `on_prep` would count a frame as failed after prep is already
-    stored, and one from `on_result` or `on_qa` would do so after the frame
-    is already on disk. bandaid, astropy, numpy and scipy are imported here
+    from `on_result` or `on_qa` would count a frame as failed after the
+    frame is already on disk. bandaid, astropy, numpy and scipy are imported here
     rather than at module scope, so the host test environment never needs
     them.
 
     The environment knobs themselves (warnings filter, keyring
     backend, negative-import cache, pyodide_http, IERS settings) live in
-    `env_setup.py` -- the one home shared with `watch_photometry.ipynb`'s
-    cell 2.
+    `env_setup.py`.
 
     bandaid's WARNING-level log records are forwarded to `log` as one
     ``bandaid: ...`` line each (see `_BandaidLogHandler`). A batch prep that
@@ -1329,10 +1442,28 @@ def make_bandaid_processor(
     `GAIA_RETRY_MAX_S`, are skipped without calling bandaid. Any other prep
     failure is retried on the next frame and leaves the cooldown step as it
     is. `clock` is the monotonic clock the prep attempt and the cooldown are
-    measured on, injectable for tests. `retry_hint`, if given, is appended in
-    parentheses to the log line that announces a cooldown: how the caller's
-    user gets an immediate retry (the dashboard's is a new folder drop, which
-    calls `reset()`; the watch notebook's is re-running its cell).
+    measured on, injectable for tests. The log line that announces a cooldown
+    ends by saying how to retry at once: a new drop, which calls `reset()`.
+
+    Batch prep asks bandaid (`incremental_star_flags`) to build an instrument's
+    per-batch star-flag list as the frames arrive (for the Seestar, the
+    static list of pixels the camera always replaces, built at the 20th
+    frame that reaches the flagger; bandaid PR #199). The frames written
+    before the list exists are flagged without it, so the processor keeps
+    each one's tables and path and, after every later frame, asks bandaid's
+    `reflag_stars` whether the list is settled; when it is, each kept frame's
+    `.star` file is written again with the list's flags applied and
+    `on_reflag(name, qa, schema_version, reason)` gets the QA record that
+    replaces its first one. `reason` is None, except when the rewrite left
+    no usable star: the file is then removed, `qa` is a skipped record and
+    `reason` says why. Like the other hooks it should not raise. The
+    returned callable also has `pending()`, the names of the frames still
+    kept (a frame in it may yet be rewritten, so its QA record is not
+    final), and `finish()`, to call when a run's frames have run out: it
+    lets bandaid build the list from fewer frames (15 to 19) and rewrites
+    what is still kept; afterwards nothing is pending. A caller must not
+    pass a frame to the processor a second time before `reset()`: every
+    bandaid call counts toward the 20 frames.
     """
     from pathlib import Path as _Path
 
@@ -1347,8 +1478,11 @@ def make_bandaid_processor(
         FrameMetadataError,
         GaiaQueryError,
         PhotometryConfig,
+        finish_star_flags,
         prepare_batch,
+        qa_record_ok,
         qa_record_skipped,
+        reflag_stars,
     )
 
     # Here, at build time, rather than on the first `process_frame` call:
@@ -1358,10 +1492,9 @@ def make_bandaid_processor(
     # session there; a rebuild re-targets the handler instead of adding one.
     log_handler = _route_bandaid_warnings(log)
 
-    if cnn is None:
-        from ballet_sgemm import load_cnn
+    from ballet_sgemm import load_cnn
 
-        cnn = load_cnn(log=log)
+    cnn = load_cnn(log=log)
 
     # The default config: bandaid's measured-versus-modelled position policy
     # (`CentroidConfig.model_faint_positions`, on by default since bandaid
@@ -1371,8 +1504,17 @@ def make_bandaid_processor(
     # described once, in docs/dashboard.md.
     config = PhotometryConfig()
     tag = provenance_tag() if provenance is None else str(provenance)
-    if not callable(results_dir):
-        os.makedirs(results_dir, exist_ok=True)
+    software = browser_photom_software()
+
+    def write_starlist(by_filter, star_path):
+        """bandaid's writer, then this repo's `photometry_software` entry.
+
+        `bandaid.write_starlist_set` is looked up at call time, not bound
+        at build time, so a caller (the tests do) can replace it after this
+        runs. Its `FrameError` propagates before anything is added.
+        """
+        bandaid.write_starlist_set(by_filter, star_path)
+        add_software_entry(star_path, software)
     # Batch prep is built from the first dropped frame that `prepare_batch`
     # accepts. Frames arrive one at a time, so each attempt hands it a
     # one-frame batch and a `BatchPrepError` leaves `prep` None for the next
@@ -1383,7 +1525,10 @@ def make_bandaid_processor(
     # slowly, cleared only by reset()), gaia_until the clock time before
     # which prep is not retried (None once the cooldown is lifted), gaia_at
     # when the last slow failure ended.
-    batch = {"prep": None, "n": 0}
+    # `held` is the frames written before the star-flag list was settled, as
+    # (name, .star path, FrameResult); `settled` stops frames being kept once
+    # bandaid has answered for every kept frame.
+    batch = {"prep": None, "n": 0, "held": [], "settled": False}
 
     def clear_gaia():
         batch.update(gaia_wait=None, gaia_until=None, gaia_at=None)
@@ -1394,9 +1539,73 @@ def make_bandaid_processor(
         if on_qa is not None:
             on_qa(name, qa, schema_version)
 
+    prep_options = {"incremental_star_flags": True}
+
+    def rewrite_if_settled(name, star_path, result):
+        """Rewrite one kept frame if bandaid's star-flag list is settled.
+
+        Returns True when the frame need not be kept any more. Nothing here
+        may raise: this runs inside a later frame's call, and an exception
+        would report that frame as failed with its own file already on disk.
+        """
+        prep = batch["prep"]
+        try:
+            if not reflag_stars(result.by_filter, prep):
+                return False
+            before = result.qa.get("n_core_replaced")
+            try:
+                write_starlist(result.by_filter, star_path)
+            except FrameError as exc:
+                # Every star is now flagged (`NoUsableStarsError`), or the
+                # rewritten list fails validation: the file written earlier
+                # is no longer right, so it goes. The frame was already
+                # counted as measured; the log line is the only notice.
+                try:
+                    os.remove(star_path)
+                except OSError:
+                    pass
+                log(f"[reflag] {name}: starlist removed after re-flagging: {exc}")
+                if on_reflag is not None:
+                    on_reflag(
+                        name,
+                        qa_record_skipped(
+                            name, exc, pointing_offset=result.pointing_offset,
+                        ),
+                        result.schema_version, str(exc),
+                    )
+                return True
+            qa = qa_record_ok(
+                result.file, result.by_filter,
+                forced_targets=prep.forced_targets,
+                pointing_offset=result.pointing_offset,
+            )
+            batch["reflagged"].append((before, qa.get("n_core_replaced")))
+            if on_reflag is not None:
+                on_reflag(name, qa, result.schema_version, None)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            log(f"[reflag] {name}: left as first written "
+                f"({type(exc).__name__}: {exc})")
+        return True
+
+    def settle_held(when):
+        """Try every kept frame; log once when any were rewritten."""
+        if not batch["held"]:
+            return
+        started = time.monotonic()
+        kept = len(batch["held"])
+        batch["reflagged"] = []
+        batch["held"] = [h for h in batch["held"] if not rewrite_if_settled(*h)]
+        done = kept - len(batch["held"])
+        if done:
+            pairs = batch["reflagged"]
+            was = sum(b or 0 for b, _ in pairs)
+            now = sum(a or 0 for _, a in pairs)
+            log(f"Star flags settled {when}: {done} earlier starlist(s) "
+                f"written again in {time.monotonic() - started:.2f} s "
+                f"(flagged stars in them {was} -> {now}).")
+
     def process_frame(path, name):
-        # `path` is already the MEMFS copy -- unlike the watch loop there is
-        # nothing to copy off the contents drive first.
+        # `path` is already the MEMFS copy.
         started = time.monotonic()
         if batch["prep"] is None:
             if batch["gaia_until"] is not None:
@@ -1433,6 +1642,7 @@ def make_bandaid_processor(
                 batch["prep"] = prepare_batch(
                     path, cnn=cnn, config=config,
                     user_specific_metadata=dict(user_meta),
+                    **prep_options,
                 )
             except BatchPrepError as exc:
                 # Fatal to *prep*, not to the run: leave it None so a later
@@ -1450,9 +1660,8 @@ def make_bandaid_processor(
                     wait = (GAIA_RETRY_FIRST_S if batch["gaia_wait"] is None
                             else min(2 * batch["gaia_wait"], GAIA_RETRY_MAX_S))
                     batch.update(gaia_wait=wait, gaia_until=now + wait, gaia_at=now)
-                    hint = f" ({retry_hint})" if retry_hint else ""
                     log(f"Gaia failed after {took:.0f} s; not retrying batch prep "
-                        f"for {wait} s{hint}.")
+                        f"for {wait} s (drop the folder or files again to retry now).")
                 # Unchanged for every cause: feedback reports and the view's
                 # "[skip]" line show the "batch prep failed: " prefix.
                 return f"batch prep failed: {exc}"
@@ -1464,8 +1673,7 @@ def make_bandaid_processor(
                 # neither the header nor `user_meta` fill (e.g. blank form
                 # lat/lon on a frame without SITELAT/SITELONG).
                 # Uncaught it would reach `FrameProcessor.run` on every frame
-                # as "FrameMetadataError: /tmp/<name>: ...", and the watch
-                # notebook would retry each file five times. Either way each
+                # as "FrameMetadataError: /tmp/<name>: ...". Either way each
                 # attempt pays the calibration (the check runs after
                 # detection, FWHM and the CNN); what this buys is the skip
                 # reason, not less work. Handled as a prep failure:
@@ -1491,8 +1699,6 @@ def make_bandaid_processor(
             # No clear_gaia() here: once prep exists it is never attempted
             # again until `reset()`, which clears the cooldown itself.
             log(f"Batch prep done: {len(batch['prep'].photometry_coords)} photometry stars.")
-            if on_prep is not None:
-                on_prep(batch["prep"])
         prep = batch["prep"]
         # bandaid's own per-frame step (consistency check, alignment,
         # photometry, the no-usable-stars check, and the QA record), the
@@ -1514,31 +1720,42 @@ def make_bandaid_processor(
                 return str(result.error)
             return f"{result.reason_type}: {result.error}"
         by_filter = result.by_filter
-        dest = _Path(results_dir() if callable(results_dir) else results_dir)
+        dest = _Path(results_dir())
+        star_path = dest / starlist_name(_Path(name).stem, tag)
         try:
-            # Looked up on `bandaid` at call time, not bound at build time,
-            # so the notebook's stage timer can wrap it after this runs.
-            bandaid.write_starlist_set(by_filter, dest / starlist_name(_Path(name).stem, tag))
+            write_starlist(by_filter, star_path)
         except FrameError as exc:
             # A frame-quality error at write time (`StarListValidationError`)
-            # is this frame's problem, skipped like any other; its QA row is
-            # rebuilt as `process_batch` rebuilds it. Anything else is a
-            # systemic write failure and propagates.
-            qa = qa_record_skipped(name, exc, pointing_offset=result.pointing_offset)
+            # is this frame's problem, skipped like any other. Its QA row is
+            # built as `process_batch` builds it since bandaid 702c844: the
+            # frame was photometered, so the row keeps what was measured and
+            # only its status changes. Anything else is a systemic write
+            # failure and propagates.
+            qa = {**qa, "status": qa_record_skipped(name, exc)["status"]}
             emit_qa(name, qa, result.schema_version)
             return str(exc)
-        # One line per frame, the same shape the watch notebook printed. The
+        # One line per frame. The
         # dashboard's counters alone cannot answer "is this actually faster
         # than 3.4 s/frame?", which is the whole reason for this design. The
         # time is the whole call (prep on the first frame, write included);
         # bandaid's own step is `result.elapsed_s`.
         batch["n"] += 1
+        if not batch["settled"]:
+            # Keep this frame until bandaid's star-flag list is settled, and
+            # ask about every kept frame now that one more has been counted.
+            # Only a measured frame is kept (a skipped one has no tables to
+            # ask with), so "nothing kept" means "settled" only here, right
+            # after a frame was added. Before the per-frame line, so its
+            # time includes the rewrites on the frame that settles them.
+            batch["held"].append((name, star_path, result))
+            settle_held(f"at frame {batch['n']}")
+            batch["settled"] = not batch["held"]
         l4 = by_filter["L4"]
         log(f"[{batch['n']:>3d}] {time.monotonic() - started:5.1f}s  {name}  "
             f"{len(l4)} stars  fwhm={l4.meta['fwhm']:.2f}px")
         emit_qa(name, qa, result.schema_version)
         if on_result is not None:
-            on_result(name, by_filter, prep)
+            on_result(by_filter)
         return None
 
     def reset():
@@ -1550,13 +1767,37 @@ def make_bandaid_processor(
         # cheap when the next folder really is the same field.
         batch["prep"] = None
         batch["n"] = 0
+        # The star-flag builder belongs to the prep, so the frames kept for
+        # it go with it; their files stay as written.
+        batch["held"] = []
+        batch["settled"] = False
         # A new folder gets an immediate attempt: re-dropping is how a tester
         # says "try again now", and it may be a different field.
         clear_gaia()
         # And a new run shows each once-per-run bandaid warning afresh.
         log_handler.seen.clear()
 
+    def finish():
+        # Called by the view when a run's frames have run out (finished or
+        # stopped). With 15 to 19 frames counted bandaid builds the list
+        # now; with fewer it logs a WARNING and the kept frames stay as
+        # written. Must not raise: the run's files are already on disk.
+        if batch["prep"] is None or batch["settled"]:
+            return
+        try:
+            finish_star_flags(batch["prep"])
+            settle_held("at the end of the run")
+        except Exception as exc:  # noqa: BLE001 - see above
+            log(f"[reflag] end-of-run star flags failed: {type(exc).__name__}: {exc}")
+        batch["held"] = []
+        batch["settled"] = True
+
+    def pending():
+        return frozenset(name for name, _path, _result in batch["held"])
+
     process_frame.reset = reset
+    process_frame.finish = finish
+    process_frame.pending = pending
     return process_frame
 
 
@@ -1565,24 +1806,13 @@ def make_bandaid_processor(
 # --------------------------------------------------------------------------
 
 
-def run_dashboard(
-    process_frame=None,
-    *,
-    results_dir="results",
-    tmpdir="/tmp",
-    chunk_bytes=CHUNK_BYTES,
-):
+def run_dashboard():
     """Build and display the dashboard. This is all the notebook calls.
 
-    With `process_frame` left as None the real bandaid pipeline is built
-    lazily, on the first dropped frame -- so the page renders (and the form is
-    usable) without waiting on the 39 MB weights download.
+    The real bandaid pipeline is built lazily, on the first dropped frame --
+    so the page renders (and the form is usable) without waiting on the
+    39 MB weights download.
     """
     from dashboard_view import DashboardView
 
-    return DashboardView(
-        process_frame=process_frame,
-        results_dir=results_dir,
-        tmpdir=tmpdir,
-        chunk_bytes=chunk_bytes,
-    ).display()
+    return DashboardView().display()

@@ -128,14 +128,29 @@ def test_an_unticked_box_sends_nothing(view):
     assert reports(view) == []
 
 
-def test_an_obscode_the_schema_refuses_is_explained_and_nothing_is_sent(view):
+def test_an_observer_code_the_form_refuses_is_explained_once_and_nothing_is_sent(view):
     fill(view, observer="AB-1")
     view.report_opt_in.value = True
-    assert "1–10 letters or digits" in view.report_notes.value
-    assert "Nothing will be sent" in view.report_notes.value
+    # The form's own error says what is wrong; the report note would only
+    # repeat it, and with the drop zone off no run can start.
+    assert "2 to 7 letters" in view.errors.value
+    assert view.report_notes.value == ""
+    assert view.drop_zone.armed is False
     manifest(view, "a.fit")
     upload(view, "a.fit")
     assert reports(view) == []
+
+
+def test_an_obscode_the_report_schema_refuses_is_explained(view):
+    # The form's rule (2 to 7 letters) is stricter than the report's (1-10
+    # letters or digits), so the form cannot produce this; the note stays as
+    # a guard should the two rules ever part.
+    fill(view)
+    view.report_opt_in.value = True
+    view._meta["observer"] = "AB-1"
+    view._refresh_report_form()
+    assert "1–10 letters or digits" in view.report_notes.value
+    assert "Nothing will be sent" in view.report_notes.value
 
 
 def test_a_comment_with_a_link_shows_why_and_is_sent_blank(view):
@@ -244,7 +259,7 @@ def test_bandaids_qa_record_and_resolved_site_reach_the_row_and_header(view):
         # What make_bandaid_processor does with the hooks it is given.
         view._on_qa(name, {"file": name, "status": "ok", "n_detected": 50,
                            "fwhm": float("nan"), "g_cut": float("inf")}, 1)
-        view._on_result(name, {"L4": Table()}, None)
+        view._on_result({"L4": Table()})
         return None
 
     view._processor = type(view._processor)(lambda: process)
@@ -445,13 +460,13 @@ def test_run_scoped_report_state_starts_over_each_run(view):
     upload(view, "a.fit")
     assert reports(view)[-1]["header"]["qa_schema"] == 3
     view._report_error_logged = True          # as if run 1's reporting had failed
-    view._on_result("a.fit", {"R": _Table({"full_image_meta": {"site_lat": -34.2, "site_lon": 151.1}})}, None)
+    view._on_result({"R": _Table({"full_image_meta": {"site_lat": -34.2, "site_lon": 151.1}})})
     view._on_qa("stale.fit", {"status": "ok"}, 3)   # a QA record no frame ever claimed
     assert view._resolved_site == (-34.2, 151.1)
     # Held for the rest of the run: a position that drifts across a whole
     # degree from frame to frame would otherwise change a header field the
     # pull script expects every chunk to repeat (conflict site_lat).
-    view._on_result("b.fit", {"R": _Table({"full_image_meta": {"site_lat": -33.9, "site_lon": 151.2}})}, None)
+    view._on_result({"R": _Table({"full_image_meta": {"site_lat": -33.9, "site_lon": 151.2}})})
     assert view._resolved_site == (-34.2, 151.1)
     view.sent.clear()
     manifest(view, "b.fit")                   # run 2: no frame reaches bandaid
@@ -942,3 +957,128 @@ def test_a_finished_run_has_no_failure(view):
 def test_the_consent_says_a_failed_run_sends_its_error_message(view):
     text = " ".join(view.report_opt_in.consent_html.split())
     assert "error message" in text and "status line" in text
+
+
+# -- rows wait for a frame's star flags (bandaid's incremental star-flag list) --
+
+
+class HoldingProcessor:
+    """Stands in for `make_bandaid_processor` with incremental star flags:
+    keeps each measured frame pending until `settle_at` frames have been
+    measured (or `finish()`), then hands the view a new QA record for each.
+    """
+
+    def __init__(self, view, settle_at, skip=()):
+        self.view, self.settle_at, self.skip = view, settle_at, set(skip)
+        self.held = []
+        self.settled = False
+        self.removed = set()
+
+    def __call__(self, path, name):
+        if name in self.skip:
+            self.view._on_qa(name, {"file": name, "status": "skipped"}, 2)
+            return "no WCS solution"
+        self.view._on_qa(name, {"file": name, "status": "ok", "n_core_replaced": 0}, 2)
+        if not self.settled:
+            self.held.append(name)
+            if len(self.held) >= self.settle_at:
+                self._settle()
+        return None
+
+    def _settle(self):
+        for name in self.held:
+            if name in self.removed:
+                self.view._on_reflag(name, {"file": name, "status": "skipped"}, 2,
+                                     "no usable stars in any filter")
+            else:
+                self.view._on_reflag(
+                    name, {"file": name, "status": "ok", "n_core_replaced": 1}, 2, None)
+        self.held = []
+        self.settled = True
+
+    def pending(self):
+        return frozenset(self.held)
+
+    def finish(self):
+        if not self.settled:
+            self._settle()
+
+    def reset(self):
+        self.held, self.settled = [], False
+
+
+def holding_view(view, **kw):
+    proc = HoldingProcessor(view, **kw)
+    view._processor = type(view._processor)(lambda: proc)
+    fill(view)
+    view.report_opt_in.value = True
+    return proc
+
+
+def rows_sent(view):
+    return [(c["row"]["file"], c["row"].get("n_core_replaced"), c["row"].get("reason"))
+            for c in reports(view) if c["type"] == "report_row"]
+
+
+def test_rows_wait_until_the_frames_star_flags_are_settled(view):
+    holding_view(view, settle_at=3)
+    manifest(view, "a.fit", "b.fit", "c.fit", "d.fit")
+    upload(view, "a.fit")
+    upload(view, "b.fit")
+    assert rows_sent(view) == []
+    upload(view, "c.fit")
+    # All three at once, in frame order, with the records that replaced the
+    # first ones.
+    assert rows_sent(view) == [("a.fit", 1, None), ("b.fit", 1, None), ("c.fit", 1, None)]
+    upload(view, "d.fit")
+    assert rows_sent(view)[-1] == ("d.fit", 0, None)
+    kinds = [c["type"] for c in reports(view)]
+    assert kinds == ["report_start"] + ["report_row"] * 4 + ["report_end"]
+
+
+def test_a_skipped_frame_behind_a_waiting_one_keeps_its_place(view):
+    holding_view(view, settle_at=2, skip={"b.fit"})
+    manifest(view, "a.fit", "b.fit", "c.fit")
+    upload(view, "a.fit")
+    upload(view, "b.fit")
+    assert rows_sent(view) == []
+    upload(view, "c.fit")
+    assert rows_sent(view) == [
+        ("a.fit", 1, None), ("b.fit", None, "no WCS solution"), ("c.fit", 1, None),
+    ]
+
+
+def test_a_short_run_sends_its_waiting_rows_before_the_end(view):
+    holding_view(view, settle_at=20)
+    manifest(view, "a.fit", "b.fit")
+    upload(view, "a.fit")
+    upload(view, "b.fit")
+    # The run ended with the frames still pending: the processor finished
+    # them, and the rows went out ahead of report_end.
+    assert rows_sent(view) == [("a.fit", 1, None), ("b.fit", 1, None)]
+    assert [c["type"] for c in reports(view)][-1] == "report_end"
+    assert [r["file"] for r in view._report_rows] == ["a.fit", "b.fit"]
+
+
+def test_a_frame_whose_rewrite_removed_its_file_is_reported_as_skipped(view):
+    proc = holding_view(view, settle_at=3)
+    # a.fit was waiting; c.fit is the frame whose own call settles the list.
+    proc.removed = {"a.fit", "c.fit"}
+    manifest(view, "a.fit", "b.fit", "c.fit")
+    for name in ("a.fit", "b.fit", "c.fit"):
+        upload(view, name)
+    gone = "no usable stars in any filter"
+    assert rows_sent(view) == [("a.fit", None, gone), ("b.fit", 1, None), ("c.fit", None, gone)]
+
+
+def test_an_unreported_run_still_collects_its_waiting_rows_for_the_preview(view):
+    holding_view(view, settle_at=2)
+    view.report_opt_in.value = False
+    manifest(view, "a.fit", "b.fit")
+    upload(view, "a.fit")
+    assert view._report_rows == []
+    upload(view, "b.fit")
+    assert [(r["file"], r["n_core_replaced"]) for r in view._report_rows] == [
+        ("a.fit", 1), ("b.fit", 1),
+    ]
+    assert reports(view) == []

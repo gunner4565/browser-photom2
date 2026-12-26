@@ -2,36 +2,27 @@
 
 What `content/photom_dashboard.py`, `content/dashboard_view.py`, `content/dropzone.py`
 and `content/dropzone.js` build, and why they're shaped the way they are. Companion
-docs: `docs/speedup-plan-2026-08.md` (the performance work this design is a response
-to) and `docs/filesystem-access-notes.md` (a related, abandoned approach to the same
-problem — mounting a real disk folder instead of uploading).
+doc: `docs/speedup-plan-2026-08.md` (the performance work this design is a response
+to).
 
 ## 1. What this is, and why
 
-`watch_photometry.ipynb` is the existing developer/debug notebook: open it in
-JupyterLab, run every cell in order, drag a folder onto the file browser's
-`incoming/` panel, and a `while True` loop polls for new files once a second. It
-keeps that developer/watch workflow, but is not untouched by this work: its
-heavy pieces now import the same modules the dashboard uses
-(`ballet_sgemm.py`, and `env_setup.py` for the environment knobs) instead of
-carrying inline copies that could drift, and its watch cell builds its
-processor from the dashboard's `make_bandaid_processor`, so the two front
-ends call bandaid through one function. It no longer imports
-`fast_centroid.py`, which has been deleted along with its validation cell:
-centroid selection now happens inside bandaid (§2).
+Before the dashboard, the pipeline ran from a JupyterLite notebook whose
+`while True` loop polled the file browser's upload folder once a second (removed; last
+in e10a4e8).
 
 The dashboard (`content/photometry_dashboard.ipynb`, rendered through Voici) is a
-second, non-Jupyter front end for the same pipeline: instructions, a metadata form,
+non-Jupyter front end for the pipeline: instructions, a metadata form,
 a folder drop zone, a live progress view, and a button that downloads a zip of the
 `.star` starlists. No code cells are visible; a non-Jupyter user drives the whole
 run from widgets.
 
-The reason to build it is performance, not just presentation. In the notebook path,
-a dropped file lands in the JupyterLite contents drive (IndexedDB) via the file
-browser's own upload handling, and the kernel then has to read it back out —
+The reason to build it is performance, not just presentation. In the old notebook
+path, a dropped file landed in the JupyterLite contents drive (IndexedDB) via the file
+browser's own upload handling, and the kernel then had to read it back out —
 every contents-drive syscall is a ~10 ms round trip brokered on the browser's main
 thread (`docs/speedup-plan-2026-08.md` §1, §3). Both of that document's confirmed
-operational rules exist only because of this broker: keep the tab *visible* (a
+operational rules existed because of this broker: keep the tab *visible* (a
 hidden tab is ~7× slower — Chrome throttles background main threads), and keep the
 dropped folder *closed* in the file browser (an open listing re-polls the drive:
 6.5 vs 3.4 s/frame).
@@ -41,11 +32,10 @@ streams each file's bytes over the widget comm straight into the kernel's own ME
 at `/tmp` (`content/photom_dashboard.py`'s module docstring;
 `photom_dashboard.ChunkAssembler`). An image never touches the contents drive. That
 means **the closed-file-browser rule stops applying entirely** — there is no
-uploaded image folder to leave open, and a Voici page has no file browser at all;
-in the JupyterLab dev site the one listing still worth keeping closed is `results/`,
-which grows by one small `.star` per frame — and it suggests a further speedup that has not
+uploaded image folder to leave open, and a Voici page has no file browser at all —
+and it suggests a further speedup that has not
 yet been measured (no contents-drive I/O at all during upload, versus the
-IndexedDB-write-then-read-back the notebook path pays for every frame). The
+IndexedDB-write-then-read-back the old notebook path paid for every frame). The
 visible-tab rule is unaffected and still applies: it is about main-thread
 throttling in general, not about the contents drive specifically. Only the `.star`
 outputs still go through the drive, in `results/`, one subfolder per run named
@@ -76,11 +66,8 @@ so the page renders and the form is usable before
 the ~39 MB Ballet CNN weights download starts. `make_bandaid_processor` builds the
 real bandaid pipeline (`prepare_batch`, then bandaid's own per-frame step
 `process_frame`, then `write_starlist_set`) with bandaid's default
-`PhotometryConfig`; it is the one place this repo calls bandaid, since
-`watch_photometry.ipynb` builds its processor from it too (passing `on_prep`
-to fix its target star and restart its stage timer at the prep/frame
-boundary, `on_result` to receive each frame's tables, and its own pre-loaded
-`cnn`), so the pin in `pixi.toml` has one call to move with it. Since bandaid
+`PhotometryConfig`; it is the one place this repo calls bandaid, so the pin
+in `pixi.toml` has one call to move with it. Since bandaid
 d6ba44a (PR #159) `process_frame` is the same function bandaid's
 `process_batch` loops over: it runs the consistency check, alignment,
 photometry and the no-usable-stars check, and returns a `FrameResult` whose
@@ -89,8 +76,9 @@ Python values). The dashboard calls it with `fail_fast=False`, so an
 unexpected error inside bandaid becomes an `error` result with a QA record
 rather than an exception, and reports it with the same `Type: message` text
 `FrameProcessor` prints for a raised one. A `FrameError` the writer raises
-after photometry (`StarListValidationError`) is skipped like any other, with
-its row rebuilt by `qa_record_skipped` as `process_batch` does. The final
+after photometry (`StarListValidationError`) is skipped like any other; its
+row keeps what was measured and takes the skipped status of
+`qa_record_skipped`, as `process_batch` does since bandaid 702c844. The final
 row of every frame that reached the per-frame step goes to the `on_qa(name,
 qa, schema_version)` hook, which the opt-in tester reports consume (§11),
 after mapping non-finite floats to null. The
@@ -194,7 +182,116 @@ bandaid CLI now behaves the same way over a folder, which is what bandaid
 photometry is unchanged; native e29ed5c is byte-identical to native
 66b4e03 and 98183ca on the 155 LS Psc frames, and the browser agrees with
 native as before (numbers in PROGRESS).
-The pin is now 9baaf7c (2026-11-05, bandaid PR #186, after PR #157 and
+The pin is now 702c844 (2026-12-17, bandaid PR #211 after PRs #200 and
+#205, 38 commits past 3ff5ac9). bandaid now writes `.star` files to AAVSO
+starlist schema 1.0.0, and takes the schema package from the
+`schemas/starlist` subdirectory of AAVSO/public-utils at the tag
+`aavso-starlist-schema-v1.0.0rc1`; the `fetch-starlist-schema` task and
+`environment.yml` follow it there (the old mwcraig/aavso-starlist-schema
+repository is archived). What that changes for the dashboard:
+
+- Every file states `schema_version` "1.0.0" and a `photometry_software`
+  list. bandaid fills it with its own entry, `"bandaid <version>"`, and the
+  dashboard adds `"browser-photom <version>"` after it (§7). It may also
+  carry `absolute_focus` (from the Seestar's `FOCUSPOS` card), `bias`, and
+  a per-star `fwhm`, which bandaid writes as null; the frame's FWHM stays
+  in each list's `fwhm`. The file names are unchanged.
+- The schema is stricter, and a frame whose file fails it is skipped at
+  write time with a `StarListValidationError` that names the field. It
+  refuses NaN, infinity and unknown keys; the observer code must be 2 to 7
+  capital letters and the site elevation between -500 and 9000 m. bandaid
+  does not check the observer code itself, so unchecked a code that breaks
+  the rule would skip every frame of the run after photometering it. The
+  form therefore asks the schema before the drop zone is enabled:
+  `validate_metadata` passes the form's own fields to
+  `StarList.model_validate` and keeps only the errors that name them, so
+  the rules are the schema's and not copies. The messages stay the form's
+  own. The code must be typed in ASCII, because `str.upper()` turns a few
+  other letters into A to Z ("ß" into "SS"). A blank form never calls
+  the schema, so pydantic and the schema package load with the first value
+  typed (0.55 s in the browser), not at page start.
+- A filter whose gain is not finite loses its own list, and the frame keeps
+  the others; the frame is skipped only when no list is left.
+- `prepare_batch` stops on a metadata key that is neither a schema field
+  nor one bandaid knows, and ignores keys that start with an underscore.
+  The form's four keys are all schema fields.
+- A frame skipped for having no usable star, or because the writer rejected
+  its file, keeps its measured numbers in its QA row (PR #200);
+  `make_bandaid_processor` builds its write-time skip row the same way now.
+  The QA columns and `FrameResult.schema_version` (2) are unchanged, so the
+  tester-report schema and the worker are untouched.
+- The GAVO fallback of the Gaia query is bounded by a polygon and tried up
+  to three times (PR #205); same host, so nothing new for the browser to
+  reach.
+- The schema package needs pydantic >= 2.11.
+
+Before that the pin was 3ff5ac9 (2026-11-30, bandaid PR #199 after PR #198, 25
+commits past 1cf212a; closes bandaid #184). It lets the Seestar's static
+list of always-overwritten pixels be built from frames given one at a time,
+which is what the dashboard needed: `prepare_batch(...,
+incremental_star_flags=True)` starts a builder that holds about 16.5 MB
+(not 20 raw frames), bandaid's `process_frame` counts each frame that
+reaches the flagger and builds the list inside the 20th, and `reflag_stars`
+and `finish_star_flags` apply the list to the frames photometered before it
+existed. `make_bandaid_processor` always asks for this and does the
+caller's part:
+
+- It keeps each measured frame's `FrameResult` and `.star` path while the
+  list is not settled, and after every later frame asks `reflag_stars` about
+  each kept frame. When the answer is True the file is written again and
+  its QA record recomputed with `qa_record_ok`; the log panel gets one line,
+  `Star flags settled at frame 20: 20 earlier starlist(s) written again in
+  0.18 s (flagged stars in them 128 -> 131).` (The 20th frame already
+  carries the list and is written a second time unchanged.)
+- `finish()` on the returned callable is called from the dashboard's end
+  hook (`DashboardView._on_run_end`), for a finished, failed or cancelled
+  run alike, before the run is offered for download. It calls
+  `finish_star_flags`, so a run that ended with 15 to 19 counted frames
+  builds the list then; with fewer there is no list, bandaid logs a
+  WARNING and the files stay as first written.
+- A rewrite that leaves no usable star removes the file and logs it. The
+  frame was already counted as measured on the page; its report row
+  becomes a skipped row. A star cannot be on the list in every frame of a
+  real field, so this is a guard, not an expected case.
+- The tester report waits: a frame's row is queued in the view until the
+  processor no longer lists the frame in `pending()`, and `on_reflag`
+  replaces the queued row's QA record, so a row always describes the file
+  as finally written. Rows go out in frame order, so a skipped frame behind
+  a waiting one waits with it. The cost: a run that dies in its first 19
+  measured frames (a closed or discarded tab, a kernel that hangs) leaves a
+  report with a header and no rows.
+- Each bandaid call counts toward the 20 frames, so a frame must never be
+  passed to the processor twice between resets. The dashboard cannot (the
+  assembler refuses a second upload of a name).
+
+Measured in headless Chrome on the built page (PROGRESS has the method):
+about 75 ms (13 %) more per frame for frames 2 to 19, about 0.27 s more on
+frame 20 (0.18 s of it writing 20 files again), nothing after; peak traced
+memory up 17.6 MB, and the WebAssembly heap 23.6 MB larger for the rest of
+the run. On the 155 LS Psc frames the browser now drops the same 25 L4 rows
+as a native run with the full list (15157 rows), where the exact test alone
+dropped 16.
+Before that the pin was 1cf212a (2026-11-28, bandaid PR #196, 38 commits past
+9baaf7c). It brought bandaid PR #183: the Seestar50 profile names the
+`seestar_core_replaced` star flagger, which runs by default
+(`PhotometryConfig.instrument_star_flags`) and drops a star from every
+filter's list on a frame where the camera overwrote the star's core pixel
+with the mean of its neighbours, costing about 20 % of the flux in that
+Bayer plane. `FrameResult.schema_version` is 2 and the QA record gains
+`n_core_replaced` (the stars dropped on that frame), which the tester
+reports carry as a new row column and the review page tallies. The flag has
+two parts in bandaid, an exact test on each frame and a static map of
+always-overwritten pixels built from the first 20 raw frames of a batch.
+At that pin `make_bandaid_processor` prepped from one frame and passed no
+`state_frames`, so the dashboard ran the exact test only.
+On the 155 LS Psc frames the exact test drops 16 of 15182 L4 rows (the map
+would drop 9 more), the surviving rows are identical to a flag-off run, a
+flag-off run is byte-identical to 9baaf7c, and the browser drops the same
+16 rows as a native exact-only run (numbers in PROGRESS). The other changes
+since 9baaf7c (`gaia_mag_limit` and `max_plane_rms_pix` moved into the
+instrument profile, local-time header handling) do not reach the dashboard:
+it uses the default config and the Seestar stamps UTC.
+Before that the pin was 9baaf7c (2026-11-05, bandaid PR #186, after PR #157 and
 PR #180). bandaid requires photutils >= 3.1.1: 3.1 is the first photutils
 with the compiled sigma-clipped `ApertureStats` that bandaid #103 and PR
 #156 wanted (bandaid expected about 26 % less time per frame natively
@@ -243,8 +340,9 @@ about 3e-5 px from float32 rounding under numpy 2, is bandaid #155 and is in
 no pin yet. This is the one place that difference is described; `docs/development.md`, PROGRESS and
 the code comments point here. Everything in `photom_dashboard.py` above
 `make_bandaid_processor` is import-free beyond the standard library
-(a rule its module docstring states), so the host test environment needs neither numpy,
-astropy, nor bandaid.
+(a rule its module docstring states), except that `validate_metadata`
+imports the starlist schema package (pydantic and numpy) when called, so
+the host test environment needs neither astropy nor bandaid.
 
 Two further fixes from the PR-review batch live in this same seam.
 `make_bandaid_processor` returns a `process_frame` with a `reset()` hook
@@ -282,17 +380,14 @@ skipped frame above)`, carrying the newest frame's time to the retry, so the
 cause, the cooldown line and the `bandaid:` lines stay on screen; each
 frame's own reason is unchanged in the skip list and the reports. The first
 frame after the cooldown retries. The log panel gets `Gaia failed after 68
-s; not retrying batch prep for 60 s (drop the folder again to retry now).`
+s; not retrying batch prep for 60 s (drop the folder or files again to retry now).`
 when a cooldown starts and `Retrying batch prep (60 s Gaia cooldown over).`
-when it is lifted. The parenthetical is the caller's `retry_hint=`: the
-dashboard's says to drop the folder again, because a new drop calls
-`reset()`, which clears the cooldown; the watch notebook builds its
-processor once and never calls `reset()`, so its hint says to re-run the
-cell, which builds a new processor. In a folder drop a skipped frame costs
+when it is lifted. The parenthetical says to drop the folder again, because
+a new drop calls `reset()`, which clears the cooldown. In a folder drop a skipped frame costs
 only its upload (tens of ms), so the cooldown outlasts the rest of the drop:
 a drop makes at most one slow attempt, the rest of its frames are skipped,
-and the doubling only matters for frames that keep arriving (the watch
-notebook). The clock is `time.monotonic` unless the `clock=` argument
+and the doubling only matters for frames that keep arriving after the
+cooldown has passed. The clock is `time.monotonic` unless the `clock=` argument
 replaces it (the tests do).
 
 bandaid's own warnings reach the log panel. bandaid puts a `NullHandler` on
@@ -355,15 +450,14 @@ absent in the wasm kernel (a comment in `dropzone.py` says so).
 ## 3. The message protocol
 
 The kernel only receives comm messages while it is idle — xeus-python delivers
-`msg:custom` between cells/handlers, not during one — so `watch()`'s `while True: …
-time.sleep()` cannot survive in this design (`photom_dashboard.py`'s module docstring; the same
-constraint is spelled out again, independently, in `content/spike_comm.ipynb`
-cell-2's comment). The setup cell displays widgets and returns immediately;
+`msg:custom` between cells/handlers, not during one — so a polling `while True: …
+time.sleep()` loop like the old developer notebook's cannot survive in this design
+(`photom_dashboard.py`'s module docstring). The setup cell displays widgets and returns immediately;
 everything happens inside `PhotometryDashboard.handle_message`.
 
 | message | direction | payload | buffers | purpose |
 |---|---|---|---|---|
-| `manifest` | JS → kernel | `{type, files:[{name,size},...], folder}` | none | seeds `RunState` with the exact file count/total bytes, opens that run's subfolder under `results/` (named after `folder`, sanitized and disambiguated; `run` when `folder` is omitted), and flips `phase` to `"running"` — or refuses the manifest outright (empty, output-name collisions; see below) (`PhotometryDashboard._on_manifest`) |
+| `manifest` | JS → kernel | `{type, files:[{name,size},...], folder}` | none | seeds `RunState` with the exact file count/total bytes, opens that run's subfolder under `results/` (named after `folder` — the dropped or picked folder's name, or for loose files the first file's name without its extension — sanitized and disambiguated; `run` when `folder` is omitted), and flips `phase` to `"running"` — or refuses the manifest outright (empty, output-name collisions; see below) (`PhotometryDashboard._on_manifest`) |
 | `chunk` | JS → kernel | `{type, name, index, nchunks}` | 1 (chunk bytes) | appends bytes to `<tmpdir>/<basename(name)>` (`PhotometryDashboard._on_chunk`) |
 | `ack` | kernel → JS | `{type, name, index}` | none | wedge detection — pacing is per-file, see below |
 | `file_done` | kernel → JS | `{type, name, ok, reason}` | none | gates the start of the *next file*'s upload |
@@ -686,10 +780,9 @@ kernel, which is why `dropzone.js` is hand-rolled around the browser's
 Voici lives in its own pixi feature (`[feature.dash]`), not the default
 environment, because of a version conflict: `voici 0.10.0` depends on
 `voici-core`, which pins `jupyterlite-core >=0.7.0,<0.8.0`, while the default
-environment's unconstrained solve resolves `jupyterlite-core 0.8.1`. Putting
-`voici` in `[dependencies]` would silently downgrade the JupyterLab dev site that
-`pixi run build`/`pixi run serve` produce (the comment above `[feature.dash]`
-in `pixi.toml` records this). Verified by
+environment's unconstrained solve resolves `jupyterlite-core 0.8.1`. The split
+is kept so the default environment's solve does not change (the comment above
+`[feature.dash]` in `pixi.toml`). Verified by
 resolving both environments (`pixi list`):
 
 | environment | `jupyterlite-core` | `anywidget` | `voici` |
@@ -720,41 +813,56 @@ pixi run build-dash     # voici build --contents content --output-dir dist-dash
 pixi run serve-dash     # http.server on :8010, serving dist-dash/
 ```
 
-**Software provenance in the output names.** The starlist schema has no
-field yet for the software that produced a starlist. Until it does, the two
-SHAs that determine a starlist's numbers ride in the file names: every
+**Software provenance in each starlist and in the output names.** Starlist
+schema 1.0.0 has a `photometry_software` field, a list with one
+`<name> <version>` entry per package. bandaid fills it with its own entry
+and overwrites anything a caller passes, so once bandaid has written a
+`.star` the dashboard adds its own entry beside bandaid's
+(`photom_dashboard.add_software_entry`, called from `make_bandaid_processor`
+for every first write and every rewrite after the star flags settle): the
+file is read as JSON, the entry appended to every list in the set, the
+result validated by the schema package's `StarListSet` and written back with
+bandaid's own serialisation, so nothing else in the file changes. A file
+from a build of this repo at `848936b` against the 702c844 pin says
+`["bandaid 0.1.dev1046+g702c844fb", "browser-photom 0.1.0+g848936b"]`. The
+browser-photom version (`browser_photom_software`) is the `version` in
+`pixi.toml` with the build's commit as a PEP 440 local label, the form
+bandaid's hatch-vcs version takes; a checkout with tracked changes gives
+`+g<sha>.dirty`, and without `build_info` the entry is
+`browser-photom unknown`.
+The two
+SHAs that determine a starlist's numbers also ride in the file names: every
 `.star` is `<frame stem>.<tag>.star` and the download is
 `<run>-starlists.<tag>.zip`, where `<tag>` is
 `bandaid-<sha>.browser-photom-<sha>` (`photom_dashboard.provenance_tag`,
 `starlist_name`, `zip_name`), e.g.
 `Light_EY_UMa_10.0s_IRCUT_20250305-040530.bandaid-33bebf5.browser-photom-e2a4c9c.star`.
 Stamping the `.star` files, not just the zip, is what makes the stamp
-survive unzipping. The kernel cannot discover either SHA itself (bandaid
+survive unzipping, and the names show the SHAs without opening a file.
+The kernel cannot discover either SHA, or this repo's version, itself (bandaid
 has no tags, so its hatch-vcs version string is not a reliable carrier, and
 browser-photom is not a package), so the `build-info` pixi task
 (`scripts/write_build_info.py`) runs on the host — after `fetch-bandaid`,
-before `build`/`build-dash` — and writes `content/build_info.py`
-(gitignored) from the two git checkouts; the module is copied into the
+before `build-dash` — and writes `content/build_info.py`
+(gitignored) from the two git checkouts and `pixi.toml`; the module is copied into the
 kernel with the rest of `content/`. A checkout with tracked changes gets a
 `-dirty` suffix on its SHA, so a starlist from a locally patched tree
 cannot pass for the committed one; untracked files (the fetched clones)
 do not count. Without the module — the host test environment, or a build
-that skipped the task — the names say `unknown` rather than the kernel
-failing in its one output path. The watch notebook writes through the same
-`make_bandaid_processor`, so its starlists carry the stamp too. When the
-schema grows a software-version field, the tag's two SHAs are what should
-move into it.
+that skipped the task — the names and the entry say `unknown` rather than
+the kernel failing in its one output path. If bandaid comes to let a caller
+add an entry to `photometry_software`, `add_software_entry` is what should
+give way to it.
 
 Entry point: `http://localhost:8010/voici/render/photometry_dashboard.html`.
-Voici's generated index page also lists the other notebooks under `content/`
-(`watch_photometry.ipynb`, `demo.ipynb`, `spike_comm.ipynb`, etc.), rendered the
-same way, since `build-dash` points at the whole `content/` directory.
+Voici's generated index page lists every notebook under `content/`, since
+`build-dash` points at the whole directory; the dashboard is now the only one.
 
 **GitHub Pages.** `.github/workflows/pages.yml` runs `pixi run -e dash
 build-dash` on `ubuntu-latest` (`pixi.toml` lists `linux-64` alongside
 `osx-arm64` for this reason; the `dash` env resolves the same versions on both),
 copies `pages/index.html` over `dist-dash/index.html` so the site root redirects
-to the dashboard, adds `.nojekyll`, and deploys `dist-dash/` (~260 MB) with
+to the dashboard, adds `.nojekyll`, and deploys `dist-dash/` (~180 MB) with
 `actions/deploy-pages` on every push to `main` (or by hand via
 `workflow_dispatch` from any branch). Public URL:
 `https://mwcraig.github.io/browser-photom/`. All of Voici's emitted URLs are
@@ -769,69 +877,14 @@ treats a bare directory positional as a glob pattern matching the directory
 itself, not the files under it — an unquoted glob would silently collect zero
 tests.
 
-## 8. The spike: `content/spike_comm.ipynb`
+## 8. The spike: `content/spike_comm.ipynb` (removed)
 
-A standalone measurement notebook, unrelated to the dashboard's own widgets except
-in spirit — it defines its own minimal anywidget (`CommSpike`) and its own tiny
-wire protocol (`down`/`down_arrived`/`down_done` for kernel→JS, `up_request`/`up`
-for JS→kernel)
-so it keeps working as a throughput probe even if the real dashboard's widgets
-change shape. It answers one question the dashboard's chunking design leans on but
-has never measured: how fast is a binary comm buffer in this kernel (xeus-python,
-wasm, under Voici), and does a 4 MiB buffer even survive the round trip intact —
-and it must be run in a browser; a native kernel's numbers are meaningless here,
-since the whole point is the wasm serialization path. `ok` on each receiver now
-folds in a `crc32` check of the payload, not just a comparison of the byte count
-received against the byte count sent — content correctness in both directions, not
-merely arrival (JS `crc32`/`content_ok` and the Python `_on_msg` handler in
-`content/spike_comm.ipynb`). The down-direction clock stops at `down_arrived`,
-sent *before* the JS receiver runs its O(size) crc32 pass, so the content check
-never sits inside the measured window; the verdict follows separately in
-`down_done`. The first transfer is started by a `ready` handshake the JS side
-sends from `render()` after registering its `msg:custom` handler — a custom
-message sent before that registration is dropped silently on the front end, and
-starting the queue directly from the driver cell raced the first `down` against
-view render (a cold-cache load loses that race, wedging the whole
-one-in-flight queue at "(no reply yet)"; that is what sank the 2026-08-22
-attempt).
-
-It round-trips five sizes (64 KiB, 256 KiB, 1 MiB, 4 MiB, and 4,150,000 bytes — a
-real Seestar frame's on-disk size) in both directions, and its final code cell
-computes a verdict from the ratio of per-byte cost at 1 MiB vs 4 MiB: below 1.2×,
-1 MiB chunking is already close to free and `CHUNK_BYTES` should stay; above that,
-raising `CHUNK_BYTES` is worth the extra peak memory (spike_comm.ipynb, driver and
-verdict cells).
-
-**Run in the browser on 2026-08-11 — half settled.** Every size round-tripped
-with `ok=True` in both directions, including a single 4 MiB buffer and the real
-4,150,000-byte frame size. **Binary comm on xeus-wasm under Voici works and does
-not truncate**, so the base64 fallback below is not needed and nothing rules out a
-larger `CHUNK_BYTES`. That run predates the `crc32` check described above, though:
-its `ok=True` verified received length matched sent length, not payload content —
-a length-only guarantee, honest as far as it goes but not the stronger claim a
-rerun against the current notebook could make.
-
-The throughput half did **not** survive scrutiny, and the notebook's own printed
-verdict ("4 MiB is meaningfully cheaper per byte — raising `CHUNK_BYTES` would pay
-off") should be disregarded. **A stale `dist/` was served.** The driver cell in
-`content/` keeps exactly one transfer in flight at a time (`_pump`/`_QUEUE`, whose
-comment explains that firing all ten at once makes every round trip after the
-first include the time spent draining the earlier payloads), but that pacing
-landed at 10:22 and the `dist/` build being served was from 10:19 — so
-`pixi run serve` handed the browser a pre-pacing copy that fires all ten requests
-in a single burst. The result is visible in the output: all ten round trips took
-0.038–0.053 s, a 1.4× spread across a 64× range of sizes. Those are ten timestamps
-taken as one queue drained in a ~50 ms window, not ten independent transfer
-measurements. The `MB/s` column is therefore `nbytes / 0.045 s`, and the reported
-"3.98× cheaper per byte at 4 MiB" is that constant divisor restated, not a
-property of the serialization path.
-
-**Clean run, 2026-08-22 — settled.** Rerun against a fresh build on a
-fresh browser origin (a new port, so no service-worker cache or IndexedDB
-drive copy could shadow the baked notebook), with the `ready` handshake and
-pre-CRC `down_arrived` timing in place. Every row `ok=True` — content-verified
-by crc32 in both directions this time, not length-only. Times climb with size
-as paced, independent measurements should:
+The measurement behind `CHUNK_BYTES`. A small standalone notebook (last
+present in e10a4e8) sent binary comm buffers of five sizes each way between
+the browser and the xeus-python kernel under Voici, timing each round trip
+and checking each payload's crc32. A run on 2026-08-11 showed binary comm
+buffers work under Voici without truncation, so no base64 fallback is
+needed. The clean run of 2026-08-22, every row verified:
 
 | size | down s / MB/s | up s / MB/s |
 |---|---|---|
@@ -841,39 +894,17 @@ as paced, independent measurements should:
 | 4 MiB | 0.018 / 234.3 | 0.023 / 180.8 |
 | 4,150,000 B | 0.019 / 220.7 | 0.021 / 193.9 |
 
-Per-byte cost at 1 MiB is 1.64× the cost at 4 MiB, which clears the verdict
-cell's mechanical 1.2× threshold — but the shape of the table says that ratio
-is fixed per-message overhead amortizing (~6–7 ms per round trip even at
-64 KiB), not a serialization cliff. In absolute terms chunking is noise: a
-real 4,150,000-byte frame uploaded as four 1 MiB chunks costs ~44 ms of comm
-against ~1.7–2.0 s of photometry per frame (§"Timing"), and a whole 67-frame
-night moves ~278 MB in a handful of seconds either way. Raising `CHUNK_BYTES`
-to 4 MiB would buy back ~20 ms/frame (~1%) at the price of ~3 MiB more peak
-kernel memory per in-flight chunk in a wasm heap that also holds MEMFS.
-**Recommendation: keep `CHUNK_BYTES = 1 << 20`** (`photom_dashboard.CHUNK_BYTES`);
-the measurement now exists to revisit if frame sizes grow.
-
-If binary comm had turned out to be broken outright (not just slow — truncated,
-wrong, or a wedged kernel), the documented fallback would have been base64 over
-the existing JSON `msg:custom` channel, at roughly 33% size overhead — that
-changes the transport underneath `ChunkAssembler` and the JS chunk loop, not the
-chunking protocol itself. The 2026-08-11 run rules this out.
+The cost is mostly a fixed ~6–7 ms per message, not a cost per byte. A real
+4,150,000-byte frame sent as four 1 MiB chunks costs ~44 ms of comm against
+~1.7–2.0 s of photometry per frame (§9), and 4 MiB chunks would save only
+~20 ms a frame for ~3 MiB more peak kernel memory. **Keep
+`CHUNK_BYTES = 1 << 20`** (settled 2026-08-22).
 
 ## 9. Known limits and open questions
 
-- **No resume across a page reload.** This is a real regression relative to the
-  notebook path, whose queue lives in the IndexedDB-backed contents drive and
-  survives a reload. Accepted deliberately: the only fallback that would restore
-  resumability is persisting incoming bytes to the drive before photometering
-  them, which reintroduces exactly the contents-drive I/O this design exists to
-  remove.
-- **The 2880-byte partial-upload heuristic and `MAX_RETRIES` retry logic are
-  gone.** They existed in `watch_photometry.ipynb`'s polling loop to guess whether
-  a file mid-upload was complete (`size % 2880 == 0`, up to 5 retries on read
-  failure) — necessary there because the watch loop only sees files after they
-  land on the drive, with no signal for "still writing." The dashboard doesn't
-  need the guess: JS knows exactly when `file.slice()`/`arrayBuffer()` has read
-  the whole file, and `nchunks` tells the kernel when a file is complete.
+- **No resume across a page reload.** Restoring it would mean persisting
+  incoming bytes to the drive before photometering them, which reintroduces
+  exactly the contents-drive I/O this design exists to remove.
 - **Cancel lands at frame granularity** (~3.4 s), not instantly — see §3.
 - **Only a flat, single folder is accepted per drop.** The front end enforces this
   before any bytes upload: a loose file dropped alongside a folder, more than one
@@ -895,34 +926,29 @@ chunking protocol itself. The 2026-08-11 run rules this out.
   no early nudge; the dialog, the run-panel notice, the title and the on-return
   banner still cover it. The pointer-exit toast relies on a document-level
   `mouseout` with a null `relatedTarget`, which MDN does not document as a
-  viewport-exit signal: it may miss in some browsers, and in the JupyterLab dev
-  site cross-origin iframes can trigger it falsely — at most once per run, since
-  it never fires twice. "Hidden" is the browser's `visibilityState`, not what the
+  viewport-exit signal: it may miss in some browsers. "Hidden" is the browser's `visibilityState`, not what the
   user can see: Chrome's occlusion tracking on macOS and Windows reports a
   window that other windows cover completely as hidden, and throttles it
   (confirmed by hand on 2026-10-10), while a tab in its own, partly visible
   window stays visible — which is why the copy says to drag the tab into its
   own window and keep part of that window uncovered. The ~7× figure was measured on
-  the notebook path (`docs/speedup-plan-2026-08.md`) and has not been
+  the old notebook path (`docs/speedup-plan-2026-08.md`) and has not been
   re-measured for the dashboard; it lives in one constant for when it is. The
   banner's frame count is approximate (§3). And throttling stretches timers too:
   the `KERNEL_TIMEOUT_MS` watchdog (§3) and the toast's 15 s auto-dismiss fire
   late, never early, while the tab is hidden. "Don't show this again" is undone
   from the page (the button under the drop zone, §4) or by clearing the
   `browser-photom:dashboard:skip-tab-warning:v1` key from site data.
-- **Still unmeasured/unverified.** A browser run on 2026-08-11 (`PROGRESS.md`)
+- **Settled by browser runs.** A browser run on 2026-08-11 (`PROGRESS.md`)
   settled the largest structural unknown: anywidget's custom comm messages behave
   the same way under Voici as under plain JupyterLab — the page rendered, the drop
   zone armed and streamed a folder over the comm, and the pipeline ran through
   batch prep (194/388 stars on-frame, matching the native measurement in
-  `docs/speedup-plan-2026-08.md` §3 exactly). Of the two things that run did
-  not settle, one is still open:
-  - **Comm throughput (still open).** `content/spike_comm.ipynb`'s 2026-08-11 per-size timings
-    are invalidated by a stale `dist/` (§8) — every round trip landed in the same
-    ~50 ms window regardless of buffer size, an artifact of a pre-pacing build
-    rather than a real measurement. `CHUNK_BYTES` stays at 1 MiB because nothing
-    argues for moving it, not because 1 MiB was shown optimal; a clean rerun
-    (rebuild first) is still needed.
+  `docs/speedup-plan-2026-08.md` §3 exactly). The two things that run did not
+  settle have both been measured since:
+  - **Comm throughput (settled 2026-08-22, §8).** Comm cost is fixed
+    per-message overhead, noise beside photometry, so `CHUNK_BYTES` stays at
+    1 MiB.
   - **Per-frame time, end to end (now measured)** — the whole performance premise of §1. The
     2026-08-11 run couldn't answer this either: at the time, the dashboard only
     logged skips, so successful frames left no trace but an advancing counter.
@@ -937,20 +963,21 @@ chunking protocol itself. The 2026-08-11 run rules this out.
 
 The Python tests (`pixi run test` / `pytest`, `pytest.ini` puts `content/` on
 `sys.path` since it's a JupyterLite contents directory, not an installed package)
-and the JS tests (`pixi run test-js`) all run natively — no browser, no astropy,
-no bandaid and no numpy needed anywhere, because photometry is injected as a
+and the JS tests (`pixi run test-js`) all run natively — no browser, no astropy
+and no bandaid needed anywhere, because photometry is injected as a
 `process_frame(path, name)` callable rather than imported at module scope (the
-module docstring; `FrameProcessor`).
+module docstring; `FrameProcessor`). The form check does call the starlist
+schema package; `docs/development.md` says how the host tests get it.
 
 | file | covers |
 |---|---|
 | `tests/test_chunk_assembly.py` | `ChunkAssembler` (ordering, out-of-order/duplicate/mismatched-`nchunks` rejection, basename sanitization against `../` paths, binary exactness, multiple files in flight) and `FrameProcessor` (MEMFS copy removed on success, on a returned skip string, and on a raised exception) |
 | `tests/test_dashboard_flow.py` | `PhotometryDashboard`'s full message protocol end to end, via a `FakeWidget` stand-in for anywidget: manifest → chunk/ack sequencing → file_done → run_done, cancel mid-upload, zip_request/zip/zip_error, malformed and buffer-less chunk messages, a second manifest restarting a finished run, and `hidden_episode` (recorded mid-run, after `run_done` and after a cancel; the 2 s threshold; reset by a new manifest but not a refused one; dismiss; the banner's "keep this tab visible" instruction only mid-run; malformed payloads ignored with no `error`; the `_HANDLERS` row's failure reply pinned to `hidden_episode_error`; a nonpositive `slowdown_factor` refused), and the reporting hooks (a raising hook costs nothing; a cancel with a reason hands `on_end` its reason and message, the first cancel's only; two-argument `on_end` hooks still called for `done` and bare cancels) |
-| `tests/test_bandaid_processor.py` | `make_bandaid_processor` against stub `bandaid`, `env_setup` and `ballet_sgemm` modules in `sys.modules`: bandaid warnings forwarded to the log as one `bandaid: ` line (bandaid's longest real per-server line whole, a multi-line message cut to its first line, an over-long one cut to 200 characters), `exc_info` records and INFO left out, non-catalog templates once per run until `reset()` or a rebuild, catalog warnings every time, one handler however often the processor is built, a raising `log` swallowed; the `Preparing the batch from <name>...` line before every `prepare_batch` call and only then, a non-Gaia `BatchPrepError` retried on the next frame, a fast Gaia failure (0.3 s, and exactly at the 10 s threshold) likewise, a slow one keeping its `batch prep failed: ` reason and starting a 60 s cooldown whose frames are skipped with the short reason without calling `prepare_batch` or emitting QA, the retry after it, doubling to the 600 s cap, a non-Gaia failure leaving the step alone, the caller's `retry_hint` in the cooldown line, a new drop after success and `reset()` starting over |
-| `tests/test_metadata.py` | `validate_metadata`'s required/optional field rules, numeric parsing, and lat/lon range checks |
+| `tests/test_bandaid_processor.py` | `make_bandaid_processor` against stub `bandaid`, `env_setup` and `ballet_sgemm` modules in `sys.modules`: bandaid warnings forwarded to the log as one `bandaid: ` line (bandaid's longest real per-server line whole, a multi-line message cut to its first line, an over-long one cut to 200 characters), `exc_info` records and INFO left out, non-catalog templates once per run until `reset()` or a rebuild, catalog warnings every time, one handler however often the processor is built, a raising `log` swallowed; the `Preparing the batch from <name>...` line before every `prepare_batch` call and only then, a non-Gaia `BatchPrepError` retried on the next frame, a fast Gaia failure (0.3 s, and exactly at the 10 s threshold) likewise, a slow one keeping its `batch prep failed: ` reason and starting a 60 s cooldown whose frames are skipped with the short reason without calling `prepare_batch` or emitting QA, the retry after it, doubling to the 600 s cap, a non-Gaia failure leaving the step alone, a new drop after success and `reset()` starting over; every `.star` written or rewritten naming both bandaid and browser-photom in `photometry_software` |
+| `tests/test_metadata.py` | `validate_metadata`'s required/optional field rules, numeric parsing, the lat/lon range checks, and the observer-code and elevation rules, which the form leaves to the starlist schema (codes not typed in ASCII refused first) |
 | `tests/test_run_state.py` | `RunState` counters — uploaded/processed/skipped/remaining bookkeeping, `finished`, and that `remaining` never goes negative |
 | `tests/test_zip.py` | `build_results_zip` — flattening to basenames, `.star`-only filtering, sorted and byte-deterministic output, and its error cases (empty/missing directory) |
-| `tests/test_provenance.py` | the software stamp (§7): `provenance_tag`/`starlist_name`/`zip_name`, the `unknown` fallback without `build_info`, the dashboard picking up a generated `build_info`, and `scripts/write_build_info.py` against throwaway git repos (both SHAs recorded, `-dirty` on tracked changes only, failure outside a checkout) |
+| `tests/test_provenance.py` | the software stamp (§7): `provenance_tag`/`starlist_name`/`zip_name`, the `unknown` fallback without `build_info`, the dashboard picking up a generated `build_info`; the `browser-photom <version>` entry (`browser_photom_software` with and without `build_info`, clean and dirty) and `add_software_entry` (bandaid's entry kept, ours appended to every list once, the file otherwise byte for byte as bandaid wrote it and still schema-valid, untouched when the schema refuses); and `scripts/write_build_info.py` against throwaway git repos (both SHAs and the `pixi.toml` version recorded, `-dirty` on tracked changes only, failure outside a checkout or without a version) |
 | `tests/test_tab_visibility.py` | the tab-visibility text builders (§4): `format_duration` (rounding before splitting into units, so 59.6 s reads "1 min"; bad input reads "0 s"), `running_notice`, `hidden_banner_text` (singular/plural, no frames, totals over several episodes), and a non-default factor flowing through all of them |
 | `tests/test_dashboard_view.py` | `DashboardView` built headlessly, with messages injected through the drop zone's own `_handle_custom_msg`: `slowdown_factor` is a synced trait, the running notice shows only while running, a `hidden_episode` shows the banner, Dismiss hides it, it survives into the done panel (without the "keep this tab visible" instruction) and is cleared by the next drop, its text is escaped, and `INSTRUCTIONS` quotes the factor; a run of Gaia-cooldown skips collapsed into one counted log line below the cause that carries the newest frame's time to the retry, restarted by any other line. Needs ipywidgets and anywidget (both in the default pixi env) |
 | `tests/test_feedback_report.py` | the tester-report rows, headers and chunks (§11), every built chunk validated against `feedback/report.schema.json` with `jsonschema`: non-finite floats nulled, unknown keys dropped and wrong types nulled, status coercion, hostile file names and reasons (URLs redacted, control characters, length), site rounding and longitude folding, obscode and comment rules (a link or over-long comment blanked, never the rows), a worst-case full chunk under 60 KB; `run.failure` (only on a final `failed` chunk, cleaned like a skip reason, capped at 300, absent rather than null, and the schema refusing what the builders never make); `QA_COLUMNS` against the schema and the pinned bandaid-src; `feedback_url()` and `write_build_info.py`'s `FEEDBACK_URL` |

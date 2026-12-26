@@ -2328,3 +2328,517 @@ e29ed5c the browser shows exactly what native 9baaf7c shows (the numpy-2
 float32-exact x/y, the extra TG row in -004601, tot_count up to 8.8e-3), so
 the browser and native sides moved together. Playwright driver and compare
 outputs in this session's scratchpad browser-9baaf7c/.
+
+# bandaid pin moved to 1cf212a (2026-11-28)
+
+The runs below were made with only the pin changed (`fetch-bandaid` at
+1cf212a on branch `bump/bandaid-core-replaced`); the report-column changes
+that complete the bump are listed at the end. 1cf212a is
+bandaid main (merge of PR #196), 38 commits past 9baaf7c, and includes
+PR #183 (`seestar_core_replaced` star flagger, on by default through the
+Seestar50 profile; `FrameResult.schema_version` 2; QA column
+`n_core_replaced`). The dashboard preps from one frame and passes no
+`state_frames`, so the browser gets the exact per-frame test only, not the
+static replacement map (bandaid #184 is still open).
+
+Host tests at this pin: `pixi run test` 612 passed, 1 failed
+(`test_qa_columns_match_the_pinned_bandaid`: `QA_COLUMNS` in
+`content/feedback_report.py` and `feedback/report.schema.json` lack
+`n_core_replaced`, so tester reports silently drop it). `pixi run test-js`
+was not rerun (no JS change).
+
+Native, 155 LS Psc frames, scratch pixi env as on 2026-11-05 (python 3.13,
+numpy 2.5.4, astropy 7.2.0, scipy 1.18.1, photutils 3.1.1, twirl 0.6.0,
+eloy a056c91, `BANDAID_BALLET_BACKEND=numpy`, bandaid CLI):
+
+- Control, 9baaf7c: 155/155 `.star` files byte-identical to
+  `~/Downloads/ls_psc_reference_star_9baaf7c/`.
+- 1cf212a with `--no-instrument-flags`: 155/155 byte-identical to the same
+  reference. Nothing else in the 38 commits changes LS Psc output.
+- 1cf212a, flag on, static map (CLI default; map of 3087 pixels): 25 star
+  rows dropped per filter (0.16 % of L4's 15182; 16 distinct stars, 20 of
+  155 frames). Every surviving row is identical to the flag-off run.
+- 1cf212a, flag on, exact test only (`_load_state_frames` patched to return
+  nothing, which is what the dashboard does): 16 rows dropped per filter
+  (0.11 % of L4; 10 distinct stars, 13 frames). The map accounts for the
+  other 9.
+- No star is dropped often: the worst is 4 of its 155 frames.
+- Wall time 51 to 53 s against 65 s for the 9baaf7c control run just
+  before (one run each, same machine).
+
+Browser (dist-dash built from 58ed042 plus the pin change, feedback URL
+unset, headless system Chrome driven by Playwright): 155/155 photometered,
+0 skipped, median 0.6 s/frame, 184 s from drop to done (CDS refused at
+once, IDIA hung about 60 s, CfA answered). Against the native exact-only
+run: row counts identical in all four filters with no one-sided rows, so
+the same 16 rows are dropped; max |dx|, |dy| 1.2e-4 px; fwhm max 2.2e-5
+relative; tot_count max 6.1e-3 (TG -045725); count_err max 1.1e-2 (TB
+-041108). These are the same figures as at 9baaf7c (issue #8 round-off).
+
+Kept in `~/Downloads`: `ls_psc_reference_star_1cf212a_exact_only/`,
+`ls_psc_reference_star_1cf212a_with_map/`, the browser zip
+(`...bandaid-1cf212a.browser-photom-58ed042-dirty.zip`),
+`ls_psc_drive_dashboard.mjs` (the Playwright driver),
+`ls_psc_flag_drop_counts.py`, `ls_psc_native_runs_1cf212a.sh` and
+`ls_psc_native_env_pixi.toml`.
+
+Made into the pin bump the same day: `n_core_replaced` added to
+`feedback_report.QA_COLUMNS` (a count column), to `qa_row` in
+`feedback/report.schema.json` and to the review page's statistics table
+(`scripts/feedback_summary.py`); the pin comment in `pixi.toml` and the pin
+named in `docs/development.md`, `docs/notebooks.md` and `docs/dashboard.md`
+updated. `pixi run test` 613 passed, `pixi run test-js` 105 passed, worker
+tests 81 passed. The worker imports the schema and refuses unknown row
+keys, so the deployed worker rejects chunks from this build until it is
+redeployed: deploy the worker from this branch before merging. Still open
+in issue #30: the static map for the browser, and what the log panel says
+about it.
+
+# Trial of bandaid PR #199 at 59a139d: Seestar static list built as frames arrive (2026-11-29)
+
+A trial against an open bandaid pull request, on the local branch
+`trial/bandaid-incremental-star-flags` (on top of the 1cf212a pin bump),
+so that anything awkward in the API can still change before it merges.
+Not for merging as is: the pin names a pull-request head.
+
+bandaid PR #199 (closes bandaid #184, the part of issue #30 still open)
+adds `prepare_batch(..., incremental_star_flags=True)`, `reflag_stars`
+and `finish_star_flags`. The Seestar's static list of camera-replaced
+pixels is then built inside `process_frame` at the 20th frame that reaches
+the flagger; the frames before it are flagged with the exact per-frame
+test only until the caller writes them again.
+
+What changed here:
+
+- `make_bandaid_processor(..., incremental_star_flags=False,
+  on_reflag=None)`. On, it keeps each measured frame's `FrameResult` and
+  `.star` path until `reflag_stars` returns True for it, then writes the
+  file again and recomputes its QA record with `qa_record_ok`. The
+  returned callable has `finish()` (calls `finish_star_flags`, then tries
+  the kept frames once more). A rewrite that leaves no usable star removes
+  the file and logs it. Nothing in the rewrite step can fail the frame
+  whose call it runs inside. One log line when frames are rewritten:
+  `Star flags settled at frame 20: 20 earlier starlist(s) written again in
+  0.18 s (flagged stars in them 128 -> 131).`
+- `LazyProcessor.finish()`, and `DashboardView._on_run_end` calls it from
+  the dashboard's end hook, before the tester report is closed and before
+  the run is offered for download. `dashboard_view.INCREMENTAL_STAR_FLAGS
+  = True` turns it on for the dashboard.
+- The watch notebook is unchanged and stays on the exact-only path: its
+  retry loop can pass a frame to bandaid twice, and each call counts
+  toward the 20 frames.
+- Eight tests in `tests/test_bandaid_processor.py`. `pixi run test` 621
+  passed, `pixi run test-js` passed.
+
+Not done, and needed before this ships:
+
+- The tester report's row for each of the first 19 frames is sent when the
+  frame finishes, before it is re-flagged, so its QA values
+  (`n_core_replaced`, star counts) are the first-pass ones. `on_reflag`
+  hands the view the recomputed record, but nothing uses it yet. Either
+  the first rows are held back until the list is settled, or a corrected
+  row is sent (a report-schema and worker change).
+- A frame whose rewrite removes its file was already counted as measured
+  on the page.
+- The notebook's retry.
+
+Browser runs (headless system Chrome driven by Playwright, feedback URL
+unset, the built page served locally; per-frame times read from the log
+panel with the per-frame line patched to milliseconds in the served copy
+only):
+
+- SS Leo, first 40 frames (30 s exposures), three runs each way. Median
+  time per frame, frames 2 to 19: 0.624, 0.624, 0.625 s on; 0.556, 0.548,
+  0.549 s off, so about 75 ms (13 %) more per frame while the list is being
+  built. Frame 20: 0.81 to 0.83 s on, 0.54 to 0.57 s off; 0.18 s of the
+  difference is writing 20 files again. Frames 21 to 40: 0.546 to 0.554 s
+  on, 0.546 to 0.558 s off.
+- LS Psc, 155 frames, one run each way: frames 2 to 19 0.664 s on, 0.589 s
+  off; frame 20 0.811 against 0.593 s; frames 21 to 155 0.535 against
+  0.537 s. 155/155 photometered both ways.
+- Memory, SS Leo 40 frames, one run each way with `tracemalloc` started at
+  import and the WebAssembly heap top read with `sbrk(0)` (both only in
+  the served copy; tracing roughly doubles the frame time, so these runs
+  give no timings). Traced bytes in use after frame 1: 235.7 MB on, 220.0
+  off (+15.7 MB, the builder). After frame 19: 239.1 against 221.4
+  (+17.7 MB; the 19 kept frames add about 2 MB, 110 KB each). After frame
+  20: 224.3 against 221.5 (+2.8 MB stays). Peak traced: 316.0 against
+  298.4 MB (+17.6). Heap top: 536.7 against 521.0 MB through frame 20,
+  544.6 against 521.0 MB from frame 21 on (+23.6 MB; the heap never
+  shrinks). The renderer's resident size (1.2 to 1.9 GB peak) scatters by
+  more than that from run to run and shows nothing.
+
+Output:
+
+- SS Leo, on against off: the on run loses 3 L4 rows in frames 1 to 19
+  (frames 1, 4 and 15), 1 in frame 20 and 7 in frames 21 to 40; no row is
+  added and every surviving row is identical. Frame
+  `Light_SS Leo_30.0s_IRCUT_20260417-224021` loses the star at x=608.61,
+  y=946.22 in all four filters, as bandaid's own run does. Two on runs are
+  identical.
+- SS Leo, first 17 frames only: the list is built at the end of the run
+  (`Star flags settled at the end of the run: 17 earlier starlist(s)
+  written again in 0.15 s`), and the 17 files are identical to the same
+  frames of the 40-frame run.
+- LS Psc 155: 15166 L4 rows off, 15157 on. These are the row counts of the
+  native 1cf212a exact-only and with-map runs, and the on run matches the
+  native with-map run row for row (the same 9 rows of 8 stars dropped,
+  none in the first 19 frames).
+
+Kept in `~/Downloads/browser_photom_trial_59a139d/`: the driver
+(`drive_trial.mjs`), the server (`serve.py`; `python -m http.server`
+drops connections when a Voici page opens a few hundred at once), the run
+script, and each run's log lines, memory samples, page text and zip.
+The kernel reads the dashboard's Python files from
+`dist-dash/xeus/browser-photom/kernel_packages/mount_0.tar.gz`, not from
+`dist-dash/files/`, so a patch to a built copy has to go into that archive.
+
+# bandaid pin moved to 3ff5ac9; static list built as frames arrive (2026-11-30)
+
+bandaid PR #199 merged as 3ff5ac9, 25 commits past 1cf212a (PR #198, the
+streaming builder, then #199, the caller's API). `src/` is the same as at
+59a139d, the commit the trial above ran, so its timing and memory numbers
+stand; the merge changed only the API page's example, which now skips
+frames with no tables (found in the trial). No requirement moved, so
+`environment.yml` is unchanged. The trial branch became the pin bump:
+branch `bump/bandaid-incremental-star-flags`, on top of the 1cf212a bump
+(PR #39, not merged yet).
+
+On top of the trial's code:
+
+- The tester report waits for a frame's star flags. `_report_frame` now
+  queues the row and `_flush_rows` sends queued rows from the front, up to
+  the first frame the processor still lists in `pending()`; `_on_reflag`
+  (the processor's `on_reflag` hook) replaces a queued row's QA record, and
+  `_report_end` sends whatever is left once the processor has finished. So
+  the first 19 measured frames' rows go out together when the list is
+  built, in frame order, each describing its file as finally written. No
+  change to the report schema, the page or the worker. The cost: a run
+  that dies in its first 19 measured frames leaves a report with a header
+  and no rows.
+- `on_reflag(name, qa, schema_version, reason)`: on a rewrite that leaves
+  no usable star the file is removed, `qa` is a skipped record and `reason`
+  says why, and the row is reported as skipped. The page had already
+  counted the frame as measured.
+- `process_frame.pending()` and `LazyProcessor.pending()`.
+- The watch notebook is not changed and leaves the option off (it is not
+  in use; its retry could count a frame twice).
+- Pin and its comment in `pixi.toml`; the pin named in
+  `docs/development.md`, `docs/notebooks.md` and `docs/dashboard.md`, which
+  also describes all of the above.
+
+Tests: `pixi run test` 626 passed (13 new: 8 for the processor, 5 for the
+report), `pixi run test-js` 105 passed, worker tests 81 passed.
+
+LS Psc, 155 frames, at 3ff5ac9:
+
+- Native (`bandaid process`, default flags, the scratch env of the
+  1cf212a trial): 155/155 in 68 s. Row for row and value for value the
+  same as the native 1cf212a run with the full list, in all four filters
+  (15157 L4 rows). Kept as `~/Downloads/ls_psc_reference_star_3ff5ac9/`.
+- Browser (dist-dash built from this branch, feedback URL unset, headless
+  system Chrome driven by Playwright): 155/155 photometered, 0 skipped,
+  median 0.5 s/frame, 105 s from drop to done. Log: `Star flags settled at
+  frame 20: 20 earlier starlist(s) written again in 0.15 s (flagged stars
+  in them 7 -> 7).` Against the native run: row counts identical in all
+  four filters with no one-sided rows (10037 TR, 7738 TB, 13185 TG, 15157
+  L4), so the browser now drops the same 25 L4 rows as native, 9 more than
+  the exact test alone; max |dx|, |dy| 1.2e-4 px; fwhm max 2.2e-5 relative;
+  tot_count max 6.1e-3 (TG -045725); count_err max 1.1e-2 (TB -041108).
+  The same figures as at 1cf212a and 9baaf7c (issue #8 round-off). Zip
+  kept in `~/Downloads`.
+- SS Leo, first 40 frames, browser: identical to the trial's run at
+  59a139d.
+
+That covers what was still open in issue #30: the static list in the
+browser, and what the log panel says about it (the `Star flags settled ...`
+line; a run that ends with fewer than 15 counted frames gets bandaid's own
+WARNING as a `bandaid: ...` line, which was not exercised in the browser).
+
+# bandaid pin moved to 702c844; starlists in AAVSO schema 1.0.0 (2026-12-17)
+
+bandaid PR #211 merged as 702c844, 38 commits past 3ff5ac9 (PR #200, a
+skipped frame keeps its diagnostics; PR #205, the GAVO polygon and repeated
+tries; then #211). bandaid now writes `.star` files to AAVSO starlist
+schema 1.0.0 and takes the schema package from AAVSO/public-utils
+(`schemas/starlist`) at the tag `aavso-starlist-schema-v1.0.0rc1`; the old
+mwcraig/aavso-starlist-schema repository is archived. Branch
+`bump/bandaid-starlist-schema-1-0`.
+
+What changed here:
+
+- `pixi.toml`: the pin and its comment. `fetch-starlist-schema` now clones
+  AAVSO/public-utils into `aavso-public-utils-src/` and checks out the tag
+  (a full clone with tags, because the package's version comes from
+  hatch-vcs). `environment.yml` installs
+  `./aavso-public-utils-src/schemas/starlist`; `.gitignore` covers the new
+  clone. No other requirement of bandaid moved. The schema package now
+  wants pydantic >= 2.11; the browser environment solved to pydantic 2.14.2
+  with pydantic-core 2.50.2 from emscripten-forge. `environment.yml` now
+  asks for `pydantic>=2.11`, because the pip block installs the package
+  without its requirements and so does not carry that floor into the
+  solve. The build made
+  `aavso_starlist_schema-1.0.0rc1` and `bandaid-0.1.dev1046+g702c844fb`.
+- `make_bandaid_processor`: when the writer rejects a frame's file
+  (`StarListValidationError`), the QA row keeps the frame's measured
+  numbers and only its status changes, as bandaid's `process_batch` does
+  since PR #200. Before, the row was rebuilt blank. The names the call site
+  uses are otherwise unchanged; `FrameResult.schema_version` is still 2 and
+  the QA columns are the same, so the tester-report schema and the worker
+  are not touched.
+- The row sent when a rewrite after star flagging leaves no usable star is
+  still the blank skipped record. bandaid never re-flags a frame it has
+  written, so it has no line to copy; its other skips of a measured frame
+  do keep the numbers. Left as it was on purpose: the case is a guard, and
+  the frame's earlier row was built before the flags changed.
+- Comments and docs that said the schema has no field for the software: it
+  has `photometry_software` now, which bandaid fills with
+  `["bandaid <version>"]` and a caller cannot add to, so the two SHAs stay
+  in the output file names.
+- The form now applies two of the schema's rules before the drop zone is
+  enabled: the observer code must be 2 to 7 letters and the site elevation
+  between -500 and 9000 m (`validate_metadata`). bandaid does not check
+  the code at the start of a run, so without this a mistyped code would
+  photometer every frame and then skip every one at write time; at 3ff5ac9
+  such a code was written into the files. The rules are not copied: the
+  form passes its own fields to the schema's `StarList.model_validate`
+  and keeps the errors that name them (latitude and longitude too, which
+  were hand copies before), with its own wording for the messages. A code
+  not typed in ASCII is refused first, since `str.upper()` turns "ß" into
+  "SS" and the schema would accept the result. The host test environment
+  gained pydantic and numpy, `pytest.ini` imports the schema package from
+  the clone, and `pixi run test` checks the clone out at the pinned tag
+  first (it contacts GitHub only when the clone or the tag is missing, so
+  the tests run offline once the clone is there). The watch
+  notebook runs its `USER_META` through the same check. The tester
+  report's own note about an observer code it cannot take (1 to 10 letters
+  or digits) now shows only for a code the form accepted, which the form's
+  stricter rule makes unreachable; it stays as a guard. This was added
+  after the LS Psc runs below, whose form values pass both rules. A
+  browser build at 0af8bf6 (headless Chrome, feedback URL unset) was made
+  for the schema call: a blank form never calls the schema, so the page
+  reaches the form in the same time as with the copied rules (5.5 to 5.9 s
+  over two runs each), and the first value typed pays the import of
+  pydantic and the schema package, 0.55 s (two runs). A one-letter code, a
+  code with a digit, "aß", "ſt" and elevations 9000.1 and -501 kept the
+  drop zone off; "wcr" and "WCR" with 300.0 turned it on, and the first 5
+  LS Psc frames were all photometered and written.
+
+Tests: `pixi run test` 653 passed (26 new: 1 for the write-time skip row,
+25 for the form rules), `pixi run test-js` 110 passed, worker tests 81
+passed.
+
+LS Psc, 155 frames, at 702c844:
+
+- Native (`bandaid process`, default flags, a scratch pixi environment:
+  numpy 2.5.4, astropy 7.2.0, scipy 1.18.1, photutils 3.1.1, pydantic
+  2.14.4, twirl 0.6.0, eloy a056c91; bandaid pip-installed from a clone,
+  because it now imports the `_version.py` hatch-vcs writes): 155/155
+  written, 0 skipped, 194 s, of which 64 s photometry and about 126 s the
+  Gaia query: vizier.cds.unistra.fr answered 404, the IDIA and CfA mirrors
+  timed out, and GAVO answered. Kept as
+  `~/Downloads/ls_psc_reference_star_702c844/`.
+- Against the 3ff5ac9 reference: the same rows in all four filters (10037
+  TR, 7738 TB, 13185 TG, 15157 L4), none one-sided, per-list fwhm
+  identical, but not bit for bit: ra/dec differ by up to 1.4e-9 deg, x/y
+  by up to 3.6e-6 px, tot_count by up to 2.9e-6 relative, count_err by up
+  to 7.4e-7, and the L4 egain by about 1e-8 in 94 lists. That is the
+  catalog server, not bandaid: 3ff5ac9 run the same day against the same
+  GAVO answer matches 702c844 row for row and value for value in all four
+  filters, egain included.
+- File differences, old to new: `schema_version` "0.1.dev73+gaddd8f13e" ->
+  "1.0.0"; each list gains `photometry_software`
+  (`["bandaid 0.1.dev1046+g702c844fb"]`), `absolute_focus` (1622.0 on the
+  first frame) and `bias` (null); each star gains `fwhm` (null). Nothing
+  removed. All 155 files pass the schema package's `validate_file`.
+- Browser (built from this branch at aaa366c with the feedback URL unset,
+  headless system Chrome driven by Playwright): 155/155 photometered, 0
+  skipped, median 0.6 s/frame, 218 s from drop to done. Of that about 62 s
+  was the Gaia query (CDS failed at once, the IDIA mirror hung, the CfA
+  mirror answered). All 155 files pass `validate_file` and carry the same
+  `schema_version` and `photometry_software` as the native ones. Against
+  the native run: row counts identical in all four filters with no
+  one-sided rows; max |dx|, |dy| 1.22e-4 px; fwhm max 2.2e-5 relative;
+  tot_count max 6.1e-3 (TG -045725); count_err max 1.1e-2 (TB -041108).
+  The same figures as at 3ff5ac9. No key differs between a browser file
+  and its native twin; of the values outside the star rows only the
+  per-list fwhm (the round-off above) and the L4 egain (about 1e-8, the
+  two catalog servers) differ.
+- `~/Downloads/ls_psc_compare_star.py` stops on the new files with
+  `KeyError: 'fwhm'` (the per-star fwhm is new, and null). A copy with a
+  four-line guard for a field that is absent or null on either side made
+  the comparisons above.
+
+Seen on the way, not part of this change: vizier.cds.unistra.fr answered
+404 to the Gaia query from both the native run and the browser on
+2026-12-17, so the first server in bandaid's list cost nothing but the
+second cost a minute.
+
+# Developer notebooks removed; the dashboard is the only front end (2026-12-17)
+
+Removed every notebook except `content/photometry_dashboard.ipynb`, with
+the code and docs that existed only for them. The last commit that has
+them is e10a4e8, the merge of PR #47.
+
+Removed:
+
+- Notebooks `demo`, `local_images`, `spike_comm`, `watch_photometry`,
+  `watch_uploads`; `content/helper.py`; `content/incoming/`;
+  `scripts/local_helper.py`; a stray tracked
+  `scripts/__pycache__/cors_proxy.cpython-310.pyc`; `docs/notebooks.md`.
+- pixi tasks `build`, `serve`, `helper`, `fetch-astrowidgets` (also taken
+  out of `build-dash`'s `depends-on`).
+- From `environment.yml`: the `./astrowidgets-src` clone and the packages
+  only astrowidgets needed (`ipyevents`, `bqplot`, `bqplot-gl`,
+  `bqplot-image-gl`, `astro-image-display-api`), and the `matplotlib` and
+  `pillow` lines, which were there only for the deleted notebooks and
+  astrowidgets. Nothing on the dashboard's path imports either (twirl
+  0.5.2, unpacked from the build, imports neither; a desktop bandaid run
+  on 3 LS Psc frames with both blocked gave identical starlists). Both
+  still reach the kernel as requirements of scikit-image: the new build
+  has `matplotlib-base` 3.11.2 and `pillow` 13.0.0, and only the thin
+  `matplotlib` wrapper package is gone.
+- The `on_prep`, `cnn` and `retry_hint` options of
+  `make_bandaid_processor`. Only the watch notebook used them differently
+  from the dashboard: `on_prep` for its stage timer and target star, `cnn`
+  for its pre-loaded weights, `retry_hint` for its own wording. The tests'
+  stand-in CNN already comes from their stub `ballet_sgemm`, and the
+  dashboard's hint ("drop the folder or files again to retry now") is now
+  written into the cooldown log line itself, unchanged word for word.
+- The rest of the options only the notebooks needed: the
+  `incremental_star_flags` switch of `make_bandaid_processor` (the
+  dashboard always builds the star-flag list as frames arrive, as it did
+  with the switch on, and `dashboard_view.INCREMENTAL_STAR_FLAGS` is gone),
+  the `log=print` defaults of `make_bandaid_processor` and `load_cnn`, the
+  plain-path form of `results_dir` (it is now always a callable), and every
+  parameter of `run_dashboard`. `on_result(name, by_filter, prep)` is now
+  `on_result(by_filter)`. One test of the switch left off is gone.
+- `PLAN.md` and `docs/filesystem-access-notes.md`; the last commit that
+  has them is 8635869.
+- The "Developer notebooks" link on `pages/index.html`.
+
+Kept on purpose:
+
+- pixi `[dependencies]` (`jupyterlite-core`, `jupyter_server`, `pip`) and
+  the `[feature.dash]` split, so neither environment's solve changes; only
+  the comment changed. `pixi.lock` is unchanged.
+- `.gitignore` entries `dist/` and `astrowidgets-src/`, for old checkouts.
+- `docs/speedup-plan-2026-08.md` as history, with a short note that the
+  files it names were removed. It is still the source of the dashboard's
+  7x hidden-tab figure.
+- `docs/dashboard.md` §8 (the comm-throughput measurement behind
+  `CHUNK_BYTES`), shortened to the 2026-08-22 table and its conclusion;
+  the section numbers are unchanged. §9's "comm throughput (still open)" now
+  agrees with §8 that the 2026-08-22 rerun settled it.
+
+Comments and docs that described the notebooks, the lab site or the helper
+as current were rewritten; where a design reason was given by contrast
+with the old drive-polling notebook, the reason stays.
+
+Tests: `pixi run test` 626 passed (627 before; the one test of a
+caller-supplied `retry_hint` is gone), `pixi run test-js` 110 passed,
+worker tests 81 passed.
+
+Browser build (bandaid 3ff5ac9, feedback URL unset, built on the scratch
+drive): `voici/render/` holds only `photometry_dashboard.html`, `files/`
+only the dashboard's modules, 179 MB against 365 MB for the 2026-12-01
+build. The kernel went from 110 to 101 packages; 10 left: astrowidgets,
+astro_image_display_api, bqplot, bqplot-gl, bqplot_image_gl, bqscales,
+ipyevents, traittypes, matplotlib (the wrapper) and pandas (pandas came in
+only for bqplot; nothing in `content/`, bandaid, eloy or twirl imports
+it), and lazy-importer arrived. Five LS Psc frames in headless Chrome:
+the form came up with no Python error and no ImportError for matplotlib
+or PIL in the console, 5/5 photometered, 0 skipped, median 0.7 s/frame.
+Against the native 3ff5ac9 reference the rows match
+one for one in all four filters (380 TR, 272 TB, 487 TG, 553 L4), max
+|dx|, |dy| 1.2e-4 px, tot_count max 2.1e-3 relative (a 5-frame run has
+no static replacement map, so small differences against the 155-frame
+reference are expected). The code changes after this run only removed the
+two unused options `cnn` and `retry_hint`, and trimmed comments and docs;
+the run was not repeated.
+
+Rebased on 2026-12-18 onto main after the 702c844 pin bump (PR #47) and
+the worker test change (PR #49). PR #47's edits to
+`content/watch_photometry.ipynb` and `docs/notebooks.md` went with the
+files, and its one sentence in `docs/dashboard.md` about the watch
+notebook's metadata check was removed. Tests after the rebase:
+`pixi run test` 652 passed (653 on main, minus the one removed test),
+`pixi run test-js` 110 passed, worker tests 81 passed with the worker's
+packages reinstalled (`npm ci`).
+
+The browser build and the 5-frame run were then repeated on the rebased
+branch (6ff0bfe, bandaid 702c844, feedback URL unset, built on the scratch
+drive). The build is the same as above: only `photometry_dashboard.html`
+under `voici/render/`, 179 MB, 101 kernel packages, the same set with only
+bandaid and the schema package changed (pydantic 2.14.2, numpy 2.5.5,
+twirl 0.5.2, aavso_starlist_schema 1.0.0rc1). The same five LS Psc frames
+in headless Chrome: the form came up with no Python error, the drop zone
+turned on once the form was filled (so pydantic and the schema package
+import in the kernel), no ImportError in the console, 5/5 photometered,
+0 skipped, median 0.7 s/frame, every file stating `schema_version`
+"1.0.0". Against the native 702c844 reference the rows match one for one
+in all four filters (380 TR, 272 TB, 487 TG, 553 L4), max |dx| 6.1e-5 px,
+|dy| 1.2e-4 px, tot_count max 2.1e-3 relative (TB; the others within
+3.8e-4), fwhm within 2.8e-6 relative, ra/dec within 1.4e-9 deg (the
+browser's Gaia answer came from a different server than the
+reference's).
+
+A last review, looking only for more to remove, led to the further cuts
+listed above (the `incremental_star_flags` switch, the plain-path
+`results_dir`, the `log=print` defaults, `on_result`'s extra arguments,
+`run_dashboard`'s parameters, `PLAN.md`, `docs/filesystem-access-notes.md`,
+the earlier-pin paragraphs of the comment above `fetch-bandaid`, and most
+of `docs/dashboard.md` §8). Tests after them: `pixi run test` 651 passed
+(652 minus the one test of the switch left off), `pixi run test-js` 110
+passed, worker tests 81 passed. The five-frame browser run was repeated on
+a build of a08848e: same build size and package set, 5/5 photometered,
+0 skipped, the same log-panel lines, and the five `.star` files are
+byte-identical to those of the 6ff0bfe run above. `pixi run -e dash
+build-dash`, the task the Pages workflow runs, was also run end to end in
+a clean checkout of 8635869 with fresh clones, and built the same site.
+
+# browser-photom's version listed in each starlist's `photometry_software` (2026-12-18)
+
+Each `.star` now names this repo beside bandaid in the schema's
+`photometry_software` list. bandaid 702c844 sets that list to
+`["bandaid <version>"]` itself (`eloy_to_starlist`, overwriting any value
+a caller passes) and has no hook for adding an entry, so the dashboard adds
+its own after bandaid's writer has run: `add_software_entry` reads the file
+as JSON, appends the entry to every list in the set (once), validates the
+result with the schema package's `StarListSet`, and writes it back with
+`model_dump_json(indent=2)`, bandaid's own serialisation.
+`make_bandaid_processor` calls it after every first write and every
+rewrite once the star flags settle. The schema allows up to 100 entries
+of 1 to 63 characters each, with no pattern and no uniqueness rule.
+
+The entry is `browser-photom <version>`, where the version is the
+`pixi.toml` `version` (now 0.1.0) with the build's commit as a PEP 440 local
+label, the form bandaid's hatch-vcs version takes: a file from this repo at
+848936b says `["bandaid 0.1.dev1046+g702c844fb", "browser-photom
+0.1.0+g848936b"]`; a dirty checkout gives `+g<sha>.dirty`; without
+`build_info` the entry is `browser-photom unknown`.
+`scripts/write_build_info.py` now also writes `VERSION` from `pixi.toml`
+(`--pixi-toml`, default this repo's) and fails without one. The SHA tags in
+the file and zip names are unchanged.
+
+Checks: read back through the schema and written again, all 155 LS Psc
+files of the native 702c844 reference come back byte for byte; with the
+entry added, all 155 still validate and differ from the reference only in
+the added entry line of each list. Tests: `pixi run test` 664 passed (651
+before; 13 new), `pixi run test-js` 110 passed, worker tests 81 passed. The
+worker's report schema and the report viewer do not read
+`photometry_software`.
+
+Browser check (2026-12-18), on a build of c78a19e made with
+`BROWSER_PHOTOM_FEEDBACK_URL` unset: the 155 LS Psc frames in headless
+Chrome, twice. Both runs finished with 155 of 155 photometered, and their
+`.star` files are byte-identical to each other. All 155 files validate, and
+every one of the 620 lists (155 files, 4 filters) reads `["bandaid
+0.1.dev1046+g702c844fb", "browser-photom 0.1.0+gc78a19e"]`, the 20 files
+written again at frame 20 included (one entry each, not two). Against the
+native 702c844 reference the agreement is that of the 702c844 browser run
+above: the same rows in every filter (10037 TR, 7738 TB, 13185 TG, 15157
+L4), max x and y difference 1.22e-4 px, `fwhm` 2.2e-5 relative; the only
+header differences are `photometry_software` and the `egain` and position
+differences at the 1e-8 level that the Gaia server causes. Median 0.6 s per
+frame, as before; the rewrite at frame 20 took 0.33 s.
